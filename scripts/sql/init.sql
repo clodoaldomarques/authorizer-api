@@ -1,0 +1,4 @@
+-- Schema do banco local.
+-- As tabelas, índices e constraints deste projeto são adicionados pelas specs
+-- em docs/specs/NNN-slug/ (sdd-implement). Mantenha este arquivo e o ConfigMap
+-- de schema em scripts/k8s/ alinhados.

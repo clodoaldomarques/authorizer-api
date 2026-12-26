@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: authorizer-api-env
+data:
+  APP_PORT: "5001"
+  MYSQL_HOST: "mysql"
+  MYSQL_PORT: "3306"
+  MYSQL_DATABASE: "authorizer"
+  AWS_ADDRESS: "http://localstack:4566"
+  AWS_REGION: "us-east-1"
+  SNS_TOPIC_ARN: "arn:aws:sns:us-east-1:000000000000:authorizer-api-sns-topic"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "otel:4317"
+  OTEL_SERVICE_NAME: "authorizer-api"

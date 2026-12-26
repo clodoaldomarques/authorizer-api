@@ -1,0 +1,66 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: authorizer-api
+  labels:
+    com.job.service: authorizer-api
+    tier: golang
+spec:
+  selector:
+    matchLabels:
+      com.job.service: authorizer-api
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        com.job.service: authorizer-api
+        tier: golang
+    spec:
+      serviceAccountName: default
+      containers:
+        - name: authorizer-api
+          image: clodoaldomarques/authorizer-api:latest
+          imagePullPolicy: "Always"
+          envFrom:
+            - configMapRef:
+                name: authorizer-api-env
+            - secretRef:
+                name: aws-credentials
+          env:
+            - name: MYSQL_USER
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: admin_user
+            - name: MYSQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: admin_password
+          ports:
+            - name: authorizer-api
+              containerPort: 5001
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "256Mi"
+              cpu: "200m"
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: authorizer-api
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: authorizer-api
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3

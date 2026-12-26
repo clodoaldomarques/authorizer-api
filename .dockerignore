@@ -1,0 +1,17 @@
+.git
+.gitignore
+*.md
+Dockerfile
+docker-compose*.yml
+.vscode
+.idea
+tmp/
+bin/
+dist/
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+.terraformrc
+terraform.rc
+.terraform.lock.hcl
+.env
