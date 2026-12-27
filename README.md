@@ -1,6 +1,6 @@
 # authorizer-api
 
-> Serviço de exemplo
+> Serviço de autorização de transações de cartão
 
 ## Visão geral
 
@@ -8,10 +8,11 @@ authorizer-api é um serviço HTTP em Go que expõe a API de authorizer. A estru
 
 ## Arquitetura
 
-- `cmd/main.go` inicia o OpenTelemetry, carrega `config.New()`, monta o servidor Echo e faz o graceful shutdown (25s).
-- `internal/adapters/inbound/http/server` registra middlewares de tracer/logger/telemetria, autenticação por `x-tenant` (`core-sdk/pkg/auth`, health isento) e as rotas `/health/live` e `/health/ready`.
-- `internal/core/authorizer/ports` define as portas; regras de negócio e adapters entram pelas specs (`sdd-plan`/`sdd-implement`).
-- `config` lê variáveis de ambiente uma vez (`sync.Once`) e expõe opções `With...`.
+- `cmd/main.go` inicia o OpenTelemetry, carrega `config.New()`, abre o MySQL, monta repositório, clients HTTP, publisher/health SNS e o caso de uso, injeta o `ports.HealthChecker` composto (MySQL + SNS) no servidor Echo e faz o graceful shutdown (25s), fechando o DB.
+- `internal/core/authorizer` concentra domínio (validação dos 19 campos, duplicidade, geração do ID, valor em `shopspring/decimal`, máscara de PAN), portas e caso de uso `Authorize` (validação → duplicidade → PIN → antifraude → `card-api` → `balances-api` → transação insert/SNS/commit → resposta), sem imports de adapters/infra.
+- `internal/adapters/inbound/http/server` registra middlewares de tracer/logger (sem body), telemetria, autenticação por `x-tenant` (`core-sdk/pkg/auth`, health isento), health checks e `POST /v1/authorizations`.
+- `internal/adapters/outbound` contém MySQL (repo transacional + health), clients HTTP (`pinauth`, `antifraud`, `cardapi`, `balancesapi` com helper `httpx` via `core-sdk/pkg/otel/httpclient`) e SNS (publisher próprio sem logar payload + health).
+- `config` lê variáveis de ambiente uma vez (`sync.Once`), expõe opções `With...`/accessors e usa `loc=UTC` na conexão MySQL.
 
 ## Layout do projeto
 
@@ -20,11 +21,16 @@ cmd/                  composition root e graceful shutdown
 config/               configuração por ambiente (singleton)
 docs/                 specs (Spec Kit) e convenção de diagramas
 internal/core/authorizer/
-  domain/             entidades e regras de negócio (a partir das specs)
-  application/        casos de uso (a partir das specs)
-  ports/              portas (HealthChecker e futuras portas)
-internal/adapters/inbound/http/  servidor Echo e health checks
-scripts/              Dockerfile, arch-check, k8s, infra local
+  domain/             Authorization, validação, DuplicateKey, ID, valor decimal, MaskPAN, erros
+  application/        casos de uso (Authorize)
+  ports/              portas de entrada/saída (AuthorizeUseCase, integrações, repo, publisher, HealthChecker)
+internal/adapters/inbound/http/  servidor Echo, health checks e handler de autorização
+internal/adapters/outbound/
+  mysql/              conexão, repositório transacional e health checker
+  sns/                publisher authorization.approved e health checker do tópico
+  http/               clientes das integrações externas (httpx, pinauth, antifraud, cardapi, balancesapi)
+scripts/              Dockerfile, arch-check, k8s, SQL, MockServer e infra local
+api/                  contrato OpenAPI
 .github/workflows/    CI e release
 ```
 
@@ -34,6 +40,7 @@ scripts/              Dockerfile, arch-check, k8s, infra local
 cp .env.example .env
 make run
 curl -i http://localhost:5001/health/live
+curl -i http://localhost:5001/health/ready
 ```
 
 Verificação: `go test ./...`, `go build ./...`, `go vet ./...`, `make arch-check`.
@@ -55,6 +62,14 @@ Configuração em `config/config.go` (singleton `sync.Once`) e `.env.example`:
 | `AWS_ACCESS_KEY_ID` | `""` | `test` | Access key (credencial de teste no LocalStack) (segredo — não versionar valor real) |
 | `AWS_SECRET_ACCESS_KEY` | `""` | `test` | Secret key (credencial de teste no LocalStack) (segredo — não versionar valor real) |
 | `SNS_TOPIC_ARN` | `""` | `arn:aws:sns:us-east-1:000000000000:authorizer-api-sns-topic` | ARN do tópico SNS |
+| `AUTH_SERVICE_URL` | `""` | `http://localhost:1080` | URL base do serviço de autenticação de PIN (MockServer local) |
+| `ANTIFRAUD_URL` | `""` | `http://localhost:1080` | URL base do serviço de antifraude (MockServer local) |
+| `CARD_API_URL` | `""` | `http://localhost:1080` | URL base do `card-api` (MockServer local) |
+| `BALANCES_API_URL` | `""` | `http://localhost:1080` | URL base do `balances-api` (MockServer local) |
+| `AUTH_SERVICE_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao serviço de PIN (duração Go) |
+| `ANTIFRAUD_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao serviço de antifraude (duração Go) |
+| `CARD_API_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao `card-api` (duração Go) |
+| `BALANCES_API_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao `balances-api` (duração Go) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | `localhost:4317` | Endpoint OTLP (lido pelo `core-sdk`/OTel) |
 | `OTEL_SERVICE_NAME` | — | `authorizer-api` | Nome do serviço na telemetria |
 
@@ -65,10 +80,10 @@ Servidor HTTP na porta `5001` (configurável por `APP_PORT`):
 | Método | Rota | Descrição |
 |---|---|---|
 | GET | `/health/live` | Liveness (processo no ar) |
-| GET | `/health/ready` | Readiness (dependências via `ports.HealthChecker`) |
+| GET | `/health/ready` | Readiness (MySQL e SNS via `ports.HealthChecker`, timeout de 500ms) |
+| POST | `/v1/authorizations` | Autoriza uma transação; exige `x-tenant` (middleware de auth) e propaga `x-cid` |
 
-Rotas de negócio serão adicionadas pela primeira spec em `docs/specs/`.
-O `api/openapi.yaml` pode ser criado/atualizado na primeira spec que expor contrato HTTP.
+O contrato completo de `POST /v1/authorizations` (19 campos, respostas `201`/`400`/`500`/`502`/`503`/`504`, headers e exemplos) está em `api/openapi.yaml`. O deadline total da autorização é fixo em 2 segundos; recusas de negócio (`55`, `05`, `51`, `94`) respondem `201` apenas com `response_code`, e falhas técnicas não persistem autorização nem publicam evento. Os dumps de MockServer para as 4 integrações ficam em `scripts/docker/mockserver/expectations.json`, e o schema MySQL em `scripts/sql/init.sql`.
 
 ## Documentação e SDD
 

@@ -11,6 +11,13 @@ import (
 
 	"github.com/clodoaldomarques/authorizer-api/config"
 	"github.com/clodoaldomarques/authorizer-api/internal/adapters/inbound/http/server"
+	"github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/http/antifraud"
+	"github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/http/balancesapi"
+	"github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/http/cardapi"
+	"github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/http/pinauth"
+	mysqladapter "github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/mysql"
+	snsadapter "github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/sns"
+	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/application"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/ports"
 	"github.com/clodoaldomarques/core-sdk/pkg/otel"
 	"github.com/clodoaldomarques/core-sdk/pkg/zap/logger"
@@ -36,10 +43,32 @@ func main() {
 
 	cfg := config.New()
 
-	// Composition root: adicione aqui os adapters de domínio quando a primeira
-	// spec os definir (ex.: repositório, publisher, consumers) e injete as portas.
-	var health healthCheckers
-	s := server.New(health)
+	db, err := mysqladapter.Open(cfg)
+	if err != nil {
+		logger.Fatal(ctx, "fail on opening mysql connection", logger.Fields{"error": err.Error()})
+	}
+
+	repo := mysqladapter.NewAuthorizationRepository(db)
+	pinClient := pinauth.New(cfg.AuthURL(), cfg.AuthTimeout())
+	fraudClient := antifraud.New(cfg.FraudURL(), cfg.FraudTimeout())
+	cardClient := cardapi.New(cfg.CardURL(), cfg.CardTimeout())
+	balancesClient := balancesapi.New(cfg.BalancesURL(), cfg.BalancesTimeout())
+	publisher := snsadapter.NewPublisher(ctx, cfg)
+
+	useCase := application.NewAuthorizeUseCase(
+		repo,
+		pinClient,
+		fraudClient,
+		cardClient,
+		balancesClient,
+		publisher,
+	)
+
+	health := healthCheckers{
+		mysqladapter.NewHealthChecker(db),
+		publisher,
+	}
+	s := server.New(health, useCase)
 
 	go func() {
 		err := s.Start(cfg.AppPort)
@@ -60,6 +89,10 @@ func main() {
 		fmt.Printf("Erro no shutdown do servidor HTTP: %v\n", err)
 	} else {
 		fmt.Println("Servidor HTTP finalizado com sucesso")
+	}
+
+	if err := db.Close(); err != nil {
+		fmt.Printf("erro ao fechar a conexão com o MySQL: %v\n", err)
 	}
 
 	if err := otel.Shutdown(shutdownCtx); err != nil {

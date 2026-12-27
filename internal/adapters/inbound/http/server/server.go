@@ -15,14 +15,20 @@ import (
 )
 
 type Server struct {
-	http   *echo.Echo
-	health ports.HealthChecker
+	http      *echo.Echo
+	health    ports.HealthChecker
+	authorize ports.AuthorizeUseCase
 }
 
-func New(health ports.HealthChecker) *Server {
+func New(health ports.HealthChecker, authorize ...ports.AuthorizeUseCase) *Server {
+	var useCase ports.AuthorizeUseCase
+	if len(authorize) > 0 {
+		useCase = authorize[0]
+	}
 	s := Server{
-		http:   echo.New(),
-		health: health,
+		http:      echo.New(),
+		health:    health,
+		authorize: useCase,
 	}
 	s.routes()
 	return &s
@@ -32,8 +38,11 @@ func (s *Server) routes() {
 	// tracer interceptor
 	s.http.Use(tracer.Interceptor())
 
-	// logger interceptor
-	s.http.Use(logger.Interceptor())
+	// logger interceptor: never log request bodies (they contain PAN/PIN/Track2/EMV).
+	s.http.Use(logger.InterceptorWithConfig(logger.InterceptorConfig{
+		LogRequestBody: false,
+		SkipPaths:      []string{"/health/live", "/health/ready"},
+	}))
 
 	s.http.Use(otelecho.Interceptor())
 	// auth interceptor: exige o x-tenant injetado pelo gateway (health isento).
@@ -45,7 +54,8 @@ func (s *Server) routes() {
 	s.http.GET("/health/live", s.Liveness)
 	s.http.GET("/health/ready", s.Readiness)
 
-	// Rotas de negócio entram nas specs em docs/specs/ (sdd-implement).
+	// Authorization
+	s.http.POST("/v1/authorizations", s.Authorize)
 }
 
 func (s *Server) Start(port int) error {

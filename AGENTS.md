@@ -11,10 +11,11 @@
 
 ## Wiring
 
-- `cmd/main.go` é a única raiz de composição: cria config, adapters (quando existirem) e injeta portas; encerra servidor e `otel.Shutdown` no shutdown de 25s.
-- `internal/adapters/inbound/http/server` registra middlewares (`tracer`, `logger`, `otelecho`, `auth` com `SkipPaths` de health) e expõe `/health/live` e `/health/ready`; readiness chama `ports.HealthChecker` com timeout de 500ms.
-- Banco configurado: `mysql` (`authorizer`); o adapter concreto e o health checker entram pela primeira spec.
-- Tópico SNS configurado via `SNS_TOPIC_ARN`; publisher concreto entra pela primeira spec.
+- `cmd/main.go` é a única raiz de composição: cria config, abre MySQL, monta `mysql.AuthorizationRepository`, clients `pinauth`/`antifraud`/`cardapi`/`balancesapi`, `sns.Publisher` (publisher + health checker), caso de uso `application.NewAuthorizeUseCase`, `healthCheckers{mysql.HealthChecker, sns.Publisher}` e injeta no `server.New(health, useCase)`; encerra servidor, fecha o DB e chama `otel.Shutdown` no shutdown de 25s.
+- `internal/adapters/inbound/http/server` registra middlewares (`tracer`, `logger.InterceptorWithConfig` com `LogRequestBody=false`, `otelecho`, `auth` com `SkipPaths` de health), expõe `/health/live`, `/health/ready` e `POST /v1/authorizations`; readiness chama `ports.HealthChecker` (MySQL + SNS) com timeout de 500ms.
+- Banco: `mysql` (`authorizer`), DDL em `scripts/sql/init.sql` (`authorizations` + `uq_authorizations_duplicate`), conexão com `loc=UTC`; health via `PingContext`.
+- SNS: tópico `SNS_TOPIC_ARN`; `internal/adapters/outbound/sns.Publisher` publica `authorization.approved` com `Event` do `core-sdk` sem logar payload (não usar `sns.Publisher.Emit`, que loga o evento completo); health via `GetTopicAttributes`.
+- Integrações HTTP: helper `internal/adapters/outbound/http/httpx` usa `core-sdk/pkg/otel/httpclient`, propaga `x-cid`/`x-tenant`, aplica timeout por chamada (`500ms` default) e classifica timeout/indisponível/resposta inválida sem logar bodies; clients em `pinauth`, `antifraud`, `cardapi` e `balancesapi`.
 - `internal/core/**` não pode importar adapters, SDK de nuvem, Echo, `config` ou transporte; `make arch-check` aplica a regra.
 
 ## Config and Make
@@ -28,7 +29,9 @@
 - Imagem: `scripts/docker/api/Dockerfile`, imagem `clodoaldomarques/authorizer-api:<tag>` publicada pelo GitHub Actions (`latest` em `main`, versão exata em tags `v*`).
 - Docker standalone: `make up`/`make docker-up` = `docker compose up -d --build`; infra local no `docker-compose.yaml` (OTel Collector, Zipkin, Prometheus, MockServer, LocalStack e Stackport, MySQL).
 - Recursos AWS locais criados por `scripts/docker/localstack/init.sh`: tópico `authorizer-api-sns-topic`.
-- MySQL local sobe pelo compose com o schema em `scripts/sql/init.sql` (tabelas entram pelas specs; mantenha `scripts/k8s/` alinhado se houver schema em ConfigMap).
+- MySQL local sobe pelo compose com o schema em `scripts/sql/init.sql` (tabela `authorizations` da spec 001; mantenha `scripts/k8s/` alinhado se houver schema em ConfigMap).
+- MockServer local (`scripts/docker/mockserver/expectations.json`) responde `/v1/pin-authentication`, `/v1/fraud-evaluations`, `/v1/cards/lookup` e `/v1/balances/accounts/entries`; o compose aponta as URLs para `http://mockserver:1080` e `.env.example` para `http://localhost:1080`, com timeouts de `500ms`.
+- O contrato HTTP fica em `api/openapi.yaml`; qualquer mudança de rota, payload ou erro atualiza spec, OpenAPI, README e `docs/specs/platform.md`.
 - Kubernetes: `make apply` aplica `scripts/k8s/`; o Deployment `authorizer-api` lê o ConfigMap `authorizer-api-env` e o secret `aws-credentials` e as credenciais MySQL do secret `mysql-credentials`. Recursos AWS do lab são provisionados pelo `infra-local`.
 - `scripts/terraform/` é referência para AWS real e não faz parte do fluxo local/lab (endpoints fixos em `192.168.67.2:30002`).
 

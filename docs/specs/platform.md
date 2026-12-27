@@ -7,8 +7,8 @@ Documento de apoio às specs, derivado de `go.mod`, `config/config.go`, `.env.ex
 - **Linguagem**: Go 1.27.1 (`go.mod`)
 - **HTTP**: Echo v4.16.0 + `core-sdk` (tracer/logger/otel/echo; auth quando habilitado)
 - **Core SDK**: `github.com/clodoaldomarques/core-sdk` v0.9.0 (env, OTel, logging)
-- **Banco**: MySQL (`authorizer`, driver `go-sql-driver/mysql` a ser adicionado pela spec)
-- **Mensageria**: SNS (`authorizer-api-sns-topic`)
+- **Banco**: MySQL (`authorizer`, driver `go-sql-driver/mysql`, conexão `parseTime=True&loc=UTC`)
+- **Mensageria**: SNS (`authorizer-api-sns-topic`), publisher próprio com `core-sdk/pkg/aws/sns.Event` (não usa `Publisher.Emit`, que loga o payload)
 - **Testes**: `testify` (unitários, sem serviços externos) e `httptest` nos handlers
 - **Observabilidade**: OpenTelemetry via `core-sdk` (`.env.example` configura endpoint e service name)
 
@@ -29,10 +29,29 @@ Fonte: `config/config.go` e `.env.example` (o `.env` real é gitignored). `make 
 | `AWS_ACCESS_KEY_ID` | `""` | `test` | Access key (credencial de teste no LocalStack) (segredo — não versionar valor real) |
 | `AWS_SECRET_ACCESS_KEY` | `""` | `test` | Secret key (credencial de teste no LocalStack) (segredo — não versionar valor real) |
 | `SNS_TOPIC_ARN` | `""` | `arn:aws:sns:us-east-1:000000000000:authorizer-api-sns-topic` | ARN do tópico SNS |
+| `AUTH_SERVICE_URL` | `""` | `http://localhost:1080` | URL base do serviço de autenticação de PIN (compose: `http://mockserver:1080`) |
+| `ANTIFRAUD_URL` | `""` | `http://localhost:1080` | URL base do serviço de antifraude (compose: `http://mockserver:1080`) |
+| `CARD_API_URL` | `""` | `http://localhost:1080` | URL base do `card-api` (compose: `http://mockserver:1080`) |
+| `BALANCES_API_URL` | `""` | `http://localhost:1080` | URL base do `balances-api` (compose: `http://mockserver:1080`) |
+| `AUTH_SERVICE_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao PIN (duração Go; default `500ms`) |
+| `ANTIFRAUD_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao antifraude (duração Go; default `500ms`) |
+| `CARD_API_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao `card-api` (duração Go; default `500ms`) |
+| `BALANCES_API_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao `balances-api` (duração Go; default `500ms`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | `localhost:4317` | Endpoint OTLP (lido pelo `core-sdk`/OTel) |
 | `OTEL_SERVICE_NAME` | — | `authorizer-api` | Nome do serviço na telemetria |
 
-`config.New()` é singleton (`sync.Once`): a primeira chamada fixa os valores lidos do ambiente e as opções `With...` alteram a instância compartilhada — evite ou isole essa mutação em testes.
+`config.New()` é singleton (`sync.Once`): a primeira chamada fixa os valores lidos do ambiente e as opções `With...` alteram a instância compartilhada — evite ou isole essa mutação em testes. O deadline total de `POST /v1/authorizations` é fixo em 2 segundos no código (`domain.TotalAuthorizationTimeout`) e prevalece sobre os timeouts por chamada.
+
+### Schema e persistência
+
+`scripts/sql/init.sql` cria a tabela `authorizations` com os 19 campos de entrada, `authorization_id_response CHAR(6)`, `response_code CHAR(2)`, `created_at DATETIME(3)` (UTC), `PRIMARY KEY (id)` e `UNIQUE KEY uq_authorizations_duplicate (rrn, stan, terminal_id, merchant_id)` (InnoDB/utf8mb4). Apenas autorizações aprovadas são gravadas. O insert ocorre em transação, o evento SNS é publicado dentro da transação e o commit só acontece após sucesso do SNS; falha do SNS ou expiração do deadline faz rollback.
+
+### Integrações e readiness
+
+- `POST /v1/authorizations` fica atrás do middleware `auth` (`x-tenant` obrigatório; health isento) e propaga `x-cid`/`x-tenant` às integrações HTTP e ao evento SNS (`x_cid`/`x_tenant`).
+- Contratos: PIN `POST {AUTH_SERVICE_URL}/v1/pin-authentication`; antifraude `POST {ANTIFRAUD_URL}/v1/fraud-evaluations`; `card-api` `POST {CARD_API_URL}/v1/cards/lookup` (`404` → `05`); `balances-api` `POST {BALANCES_API_URL}/v1/balances/accounts/entries` (`400 ERR0003` com `insuficient balance` → `51`). Os dumps locais ficam em `scripts/docker/mockserver/expectations.json`.
+- `/health/ready` verifica MySQL (`PingContext`) e SNS (`GetTopicAttributes`) via `ports.HealthChecker` composto em `cmd/main.go`, com timeout de 500ms; `/health/live` não consulta dependências.
+- O logger da aplicação roda com `LogRequestBody=false` (evita PAN/PIN/Track 2/EMV em logs); o publisher SNS não loga o payload. O contrato HTTP está em `api/openapi.yaml`.
 
 ## Ambiente local e deploy
 

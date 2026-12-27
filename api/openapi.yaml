@@ -1,0 +1,353 @@
+openapi: 3.1.0
+info:
+  title: Authorizer API
+  version: 1.0.0
+  summary: Autorização de transação por tenant.
+  description: >-
+    Contrato HTTP do authorizer-api derivado da spec
+    001-autorizacao-de-transacao. O endpoint POST /v1/authorizations valida os
+    19 campos da requisição, consulta duplicidade, executa PIN, antifraude,
+    card-api e balances-api em sequência, persiste a autorização aprovada em
+    transação e publica o evento authorization.approved no SNS. Erros seguem o
+    envelope {error}. Campos sensíveis (PAN, PIN block, Track 2 e ICC/EMV) não
+    são expostos em logs nem em respostas de erro.
+  contact:
+    name: Clodoaldo Marques
+    url: https://github.com/clodoaldomarques/authorizer-api
+servers:
+  - url: http://localhost:30080
+    description: Kong do laboratório (JWT na borda; prefixo /authorizer-api; injeta x-tenant)
+  - url: http://localhost:5001
+    description: Serviço direto (make run; requer x-tenant)
+security:
+  - bearerAuth: []
+tags:
+  - name: health
+    description: Verificações de disponibilidade
+  - name: authorizations
+    description: Autorização de transações de cartão
+paths:
+  /health/live:
+    get:
+      tags:
+        - health
+      operationId: liveness
+      summary: Verifica se o processo está ativo
+      description: Não consulta dependências externas.
+      security: []
+      responses:
+        '200':
+          description: Processo ativo, sem corpo
+  /health/ready:
+    get:
+      tags:
+        - health
+      operationId: readiness
+      summary: Verifica MySQL e SNS
+      description: >-
+        Executa os health checkers injetados (MySQL via PingContext e SNS via
+        GetTopicAttributes) com timeout de 500ms.
+      security: []
+      responses:
+        '200':
+          description: Dependências disponíveis, sem corpo
+        '503':
+          description: Alguma dependência indisponível, sem corpo
+  /v1/authorizations:
+    post:
+      tags:
+        - authorizations
+      operationId: authorizeTransaction
+      summary: Autoriza uma transação
+      description: >-
+        Valida os 19 campos obrigatórios, verifica duplicidade por
+        (rrn, stan, terminal_id, merchant_id), autentica o PIN, avalia
+        antifraude, consulta o account_id no card-api, bloqueia o valor no
+        balances-api, persiste a autorização aprovada em transação, publica o
+        evento authorization.approved no SNS e faz commit somente após o SNS.
+        O deadline total é fixo em 2 segundos. Aprovações e recusas de negócio
+        respondem 201; na aprovação o authorization_id_response é retornado,
+        nas recusas apenas response_code.
+      parameters:
+        - $ref: '#/components/parameters/XTenant'
+        - $ref: '#/components/parameters/XCID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthorizationRequest'
+            example:
+              pan: '4111111111111111'
+              processing_code: '003000'
+              transaction_amount: 1234
+              transmission_date_time: '1227120000'
+              stan: '000123'
+              local_time_date: '1200001227'
+              expiration_date: '3012'
+              mcc: '5411'
+              pos_entry_mode: '051'
+              card_sequence_number: '001'
+              pos_condition_code: '00'
+              track_2_data: '4111111111111111=30121010000000000000'
+              rrn: '123456789012'
+              terminal_id: 'TERM0001'
+              merchant_id: 'MERCHANT0000001'
+              card_acceptor_name_location: 'LOJA EXEMPLO SAO PAULO BR'
+              currency_code: '986'
+              pin_data: 'ABCDEF0123456789'
+              icc_emv_system_related_data: '9F2608A1B2C3D4E5F607'
+      responses:
+        '201':
+          description: >-
+            Aprovada (com authorization_id_response e response_code 00) ou
+            recusa de negócio (apenas response_code 55, 05, 51 ou 94).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorizationResponse'
+              examples:
+                approved:
+                  summary: Autorização aprovada
+                  value:
+                    authorization_id_response: ABC123
+                    response_code: '00'
+                invalidPin:
+                  summary: PIN inválido
+                  value:
+                    response_code: '55'
+                fraudDenied:
+                  summary: Recusa antifraude
+                  value:
+                    response_code: '05'
+                cardNotFound:
+                  summary: Cartão não encontrado
+                  value:
+                    response_code: '05'
+                insufficientBalance:
+                  summary: Saldo insuficiente
+                  value:
+                    response_code: '51'
+                duplicate:
+                  summary: Autorização duplicada
+                  value:
+                    response_code: '94'
+        '400':
+          description: JSON inválido ou campo obrigatório ausente/inválido
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidPayload:
+                  summary: JSON inválido ou tipo inválido
+                  value:
+                    error: invalid payload
+                validationFailed:
+                  summary: Campo ausente ou fora das regras
+                  value:
+                    error: 'validation failed: pan'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        Token validado pelo Kong, que injeta x-tenant a partir do consumidor.
+  parameters:
+    XTenant:
+      name: x-tenant
+      in: header
+      required: false
+      description: >-
+        Tenant confiável. O Kong o injeta a partir do JWT e remove o valor
+        enviado pelo cliente. Ao chamar o serviço direto, é obrigatório (401
+        quando ausente).
+      schema:
+        type: string
+      example: TN-12345678
+    XCID:
+      name: x-cid
+      in: header
+      required: false
+      description: >-
+        Correlation id recebido, propagado às integrações externas e ao evento
+        SNS (x_cid).
+      schema:
+        type: string
+      example: 0f4d2b1a-6c3e-4d5f-8a9b-0c1d2e3f4a5b
+  responses:
+    Unauthorized:
+      description: x-tenant ausente (middleware de auth)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: missing tenant
+    InternalServerError:
+      description: Falha interna não mapeada
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: internal server error
+    BadGateway:
+      description: Resposta inválida de serviço externo
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: invalid dependency response
+    ServiceUnavailable:
+      description: Serviço externo indisponível ou falha no SNS
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: dependency unavailable
+    GatewayTimeout:
+      description: Timeout de serviço externo ou deadline total de 2s excedido
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: dependency timeout
+  schemas:
+    AuthorizationRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - pan
+        - processing_code
+        - transaction_amount
+        - transmission_date_time
+        - stan
+        - local_time_date
+        - expiration_date
+        - mcc
+        - pos_entry_mode
+        - card_sequence_number
+        - pos_condition_code
+        - track_2_data
+        - rrn
+        - terminal_id
+        - merchant_id
+        - card_acceptor_name_location
+        - currency_code
+        - pin_data
+        - icc_emv_system_related_data
+      properties:
+        pan:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: PAN do cartão (sensível; mascarado em logs).
+        processing_code:
+          type: string
+          pattern: '^[0-9]{6}$'
+        transaction_amount:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Valor em centavos; aceita apenas inteiro > 0.
+        transmission_date_time:
+          type: string
+          pattern: '^[0-9]{10}$'
+          description: MMDDhhmmss (mês 01-12, dia 01-31, hora 00-23, min/seg 00-59).
+        stan:
+          type: string
+          pattern: '^[0-9]{6}$'
+        local_time_date:
+          type: string
+          pattern: '^[0-9]{10}$'
+          description: hhmmssMMDD (hora 00-23, min/seg 00-59, mês 01-12, dia 01-31).
+        expiration_date:
+          type: string
+          pattern: '^[0-9]{4}$'
+          description: AAMM (mês 01-12).
+        mcc:
+          type: string
+          pattern: '^[0-9]{4}$'
+        pos_entry_mode:
+          type: string
+          pattern: '^[0-9]{3}$'
+        card_sequence_number:
+          type: string
+          pattern: '^[0-9]{3}$'
+        pos_condition_code:
+          type: string
+          pattern: '^[0-9]{2}$'
+        track_2_data:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Track 2 (sensível; nunca logado).
+        rrn:
+          type: string
+          pattern: '^[A-Za-z0-9]{12}$'
+        terminal_id:
+          type: string
+          minLength: 8
+          maxLength: 8
+        merchant_id:
+          type: string
+          minLength: 15
+          maxLength: 15
+        card_acceptor_name_location:
+          type: string
+          minLength: 1
+          maxLength: 40
+        currency_code:
+          type: string
+          pattern: '^[0-9]{3}$'
+          description: Código ISO 4217.
+        pin_data:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: PIN block (sensível; nunca logado).
+        icc_emv_system_related_data:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: Dados ICC/EMV (sensível; nunca logado).
+    AuthorizationResponse:
+      type: object
+      required:
+        - response_code
+      properties:
+        authorization_id_response:
+          type: string
+          pattern: '^[A-Z0-9]{6}$'
+          description: Presente apenas na aprovação (response_code 00).
+        response_code:
+          type: string
+          enum:
+            - '00'
+            - '05'
+            - '51'
+            - '55'
+            - '94'
+    ErrorResponse:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
