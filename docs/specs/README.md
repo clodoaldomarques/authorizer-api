@@ -2,7 +2,7 @@
 
 Este diretório contém as especificações no formato do GitHub Spec Kit (`spec.md`, `plan.md`, `tasks.md`), além da constituição e do contexto de plataforma do projeto.
 
-> Projeto iniciado em 2026-12-26. Ainda não há funcionalidades especificadas; a primeira nasce pelo fluxo `sdd-refine` → `sdd-plan` → `sdd-implement`.
+> Projeto iniciado em 2026-12-26. Primeira funcionalidade especificada em 2026-12-27 pelo fluxo `sdd-refine` → `sdd-plan`, pronta para `sdd-implement`.
 
 ## Estrutura
 
@@ -23,7 +23,7 @@ Este diretório contém as especificações no formato do GitHub Spec Kit (`spec
 
 | ID | Capacidade | Status |
 |---|---|---|
-| — | Nenhuma spec ainda | — |
+| [`001-autorizacao-de-transacao`](001-autorizacao-de-transacao/spec.md) | Autorização de transação (`POST /v1/authorizations`) | Especificada — pronta para implementação (`spec.md`, `plan.md`, `tasks.md`) |
 
 ## Princípios que atravessam as capacidades
 
