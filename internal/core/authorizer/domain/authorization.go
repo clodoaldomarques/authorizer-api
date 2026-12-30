@@ -23,10 +23,15 @@ const (
 	ResponseCodeInvalidPIN          = "55"
 	ResponseCodeDuplicate           = "94"
 
+	// MTI values with special business handling.
+	MTIAuthorization = "0100"
+	MTIReversal      = "0400"
+
 	authorizationIDLength = 6
 )
 
 var (
+	reMTI                   = regexp.MustCompile(`^[0-9]{4}$`)
 	reProcessingCode        = regexp.MustCompile(`^[0-9]{6}$`)
 	reSTAN                  = regexp.MustCompile(`^[0-9]{6}$`)
 	reMCC                   = regexp.MustCompile(`^[0-9]{4}$`)
@@ -38,8 +43,9 @@ var (
 	authorizationIDAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 )
 
-// AuthorizationInput holds the 19 fields received from the acquirer.
+// AuthorizationInput holds the 20 fields received from the acquirer.
 type AuthorizationInput struct {
+	MTI                      string
 	PAN                      string
 	ProcessingCode           string
 	TransactionAmount        int64
@@ -61,9 +67,12 @@ type AuthorizationInput struct {
 	ICCEMVSystemRelatedData  string
 }
 
-// Validate checks presence, type-independent format and size rules for all 19
+// Validate checks presence, type-independent format and size rules for all 20
 // input fields, returning a *ValidationError for the first invalid field.
 func (in AuthorizationInput) Validate() error {
+	if !reMTI.MatchString(in.MTI) {
+		return validationError("mti")
+	}
 	if n := utf8.RuneCountInString(in.PAN); n < 1 || n > 255 {
 		return validationError("pan")
 	}
@@ -127,6 +136,7 @@ func (in AuthorizationInput) Validate() error {
 // ToAuthorization converts a validated input into the domain entity.
 func (in AuthorizationInput) ToAuthorization() Authorization {
 	return Authorization{
+		MTI:                      in.MTI,
 		PAN:                      in.PAN,
 		ProcessingCode:           in.ProcessingCode,
 		TransactionAmount:        in.TransactionAmount,
@@ -149,8 +159,9 @@ func (in AuthorizationInput) ToAuthorization() Authorization {
 	}
 }
 
-// Authorization is an approved transaction authorization.
+// Authorization is an approved transaction authorization or reversal.
 type Authorization struct {
+	MTI                      string
 	PAN                      string
 	ProcessingCode           string
 	TransactionAmount        int64
@@ -181,6 +192,7 @@ type DuplicateKey struct {
 	STAN       string
 	TerminalID string
 	MerchantID string
+	MTI        string
 }
 
 // DuplicateKey returns the duplicate detection key for the authorization.
@@ -190,7 +202,21 @@ func (a Authorization) DuplicateKey() DuplicateKey {
 		STAN:       a.STAN,
 		TerminalID: a.TerminalID,
 		MerchantID: a.MerchantID,
+		MTI:        a.MTI,
 	}
+}
+
+// OriginalKey returns the key used to locate the original authorization of a
+// reversal (MTI 0100 with the same RRN, STAN, terminal and merchant).
+func (a Authorization) OriginalKey() DuplicateKey {
+	key := a.DuplicateKey()
+	key.MTI = MTIAuthorization
+	return key
+}
+
+// IsReversal reports whether the message is a reversal (MTI 0400).
+func (a Authorization) IsReversal() bool {
+	return a.MTI == MTIReversal
 }
 
 // AmountBRL converts the integer amount in cents to a decimal in reais.

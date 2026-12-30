@@ -1,6 +1,6 @@
 # Plano de Implementação: Autorização de Transação — `github.com/clodoaldomarques/authorizer-api`
 
-**Branch**: `001-autorizacao-de-transacao` | **Data**: 2026-12-27 | **Repo**: `github.com/clodoaldomarques/authorizer-api`
+**Branch**: `001-autorizacao-de-transacao` | **Data**: 2026-12-27 (revisão MTI 2026-12-29) | **Repo**: `github.com/clodoaldomarques/authorizer-api`
 
 **Entrada**: [spec.md](spec.md), `docs/specs/constitution.md`, `docs/specs/platform.md`, `docs/plan/001-autorizacao-de-transacao/refinement.md`, `docs/stories/001-autorizacao-de-transacao.md`, `/home/clodoaldo/Projects/balances-api/api/openapi.yaml`.
 
@@ -8,13 +8,13 @@
 
 ## Resumo
 
-Implementar o endpoint `POST /v1/authorizations` no `authorizer-api` com arquitetura hexagonal: domínio com validação dos 19 campos, chave de duplicidade, valor monetário em `shopspring/decimal` e regras de resposta; caso de uso orquestrando verificação de duplicidade, autenticação de PIN, antifraude, consulta de `account_id` UUID string no `card-api`, bloqueio no `balances-api`, geração de `authorization_id_response`, persistência transacional em MySQL e publicação de evento `authorization.approved` no SNS; adapters HTTP, MySQL, SNS e health checks; configuração por ambiente; logs/spans sem dados sensíveis; atualização de schema, OpenAPI, documentação e infraestrutura local. O deadline total é fixo em 2 segundos, com timeout configurável por chamada (default `500ms`). Em falha do SNS após o insert, a transação sofre rollback e a resposta é `503` (decisão DC19).
+Implementar o endpoint `POST /v1/authorizations` no `authorizer-api` com arquitetura hexagonal: domínio com validação dos 20 campos (incluindo `mti`), chave de duplicidade com `mti`, valor monetário em `shopspring/decimal` e regras de resposta; caso de uso orquestrando verificação de duplicidade, fluxo de autorização (incluindo merchant return `0100`/`200000`) com PIN → antifraude → consulta de `account_id` UUID string no `card-api` → bloqueio no `balances-api`, e fluxo de reversão `0400` (localiza original `0100` → `card-api` → estorno no `balances-api`, sem PIN nem antifraude), geração de `authorization_id_response`, persistência transacional em MySQL e publicação de evento `authorization.approved` no SNS; adapters HTTP, MySQL, SNS e health checks; configuração por ambiente; logs/spans sem dados sensíveis; atualização de schema, OpenAPI, documentação e infraestrutura local. O deadline total é fixo em 2 segundos, com timeout configurável por chamada (default `500ms`). Em falha do SNS após o insert, a transação sofre rollback e a resposta é `503` (decisão DC19). A revisão MTI de 2026-12-29 acrescenta `mti` ao payload, persistência, evento e chave de duplicidade e define as regras de `0400` e `0100`/`200000` (DC21–DC25).
 
 ## Contexto Técnico
 
 - **Linguagem/Versão**: Go 1.27.1 (`go.mod`).
 - **Dependências principais**: `github.com/clodoaldomarques/core-sdk` v0.9.0 (auth, env, otel, httpclient, zap/logger, aws/sns); `github.com/labstack/echo/v4` v4.16.0; `github.com/stretchr/testify` v1.12.1. A adicionar como diretas: `github.com/go-sql-driver/mysql` (driver MySQL, já previsto em `platform.md`), `github.com/shopspring/decimal` (valores monetários, exigido na constituição), `github.com/google/uuid` (já indireto v1.6.0, promovido a direto para `correlation_id`/`event_id`) e `github.com/aws/aws-sdk-go-v2/service/sns` (já transitivo via `core-sdk`, necessário ao publisher que não loga o payload). Versões exatas de mysql/decimal/SNS resolvidas por `go get`/`go mod tidy` na implementação.
-- **Armazenamento**: MySQL `authorizer`, tabela `authorizations` (DDL em `scripts/sql/init.sql`) com `id BIGINT AUTO_INCREMENT`, 19 campos de entrada, `authorization_id_response`, `response_code`, `created_at DATETIME(3)` e `UNIQUE KEY uq_authorizations_duplicate (rrn, stan, terminal_id, merchant_id)`; conexão com `loc=UTC`.
+- **Armazenamento**: MySQL `authorizer`, tabela `authorizations` (DDL em `scripts/sql/init.sql`) com `id BIGINT AUTO_INCREMENT`, 20 campos de entrada (incluindo `mti CHAR(4)`), `authorization_id_response`, `response_code`, `created_at DATETIME(3)` e `UNIQUE KEY uq_authorizations_duplicate (rrn, stan, terminal_id, merchant_id, mti)`; conexão com `loc=UTC`.
 - **Autenticação/isolamento**: middleware existente `auth.InterceptorWithConfig` (rota não isenta; `x-tenant` obrigatório, health isento); `x-cid` e `x-tenant` propagados às integrações e ao evento.
 - **Mensageria/integrações**: SNS configurado por `SNS_TOPIC_ARN` (`authorizer-api-sns-topic` no local); chamadas HTTP/JSON para autenticação (`/v1/pin-authentication`), antifraude (`/v1/fraud-evaluations`), `card-api` (`/v1/cards/lookup`) e `balances-api` (`/v1/balances/accounts/entries`), com URLs base e timeouts em variáveis de ambiente.
 - **Testes**: `testify` + `httptest` + fakes em memória para as portas; cliente HTTP testado com `httptest.Server`; adapter MySQL testado com driver fake em memória via `database/sql/driver` (sem dependência externa); publisher SNS testado com fake/client stub; sem Docker/LocalStack/serviços externos.
@@ -71,9 +71,9 @@ config/
 internal/core/authorizer/
 ├── domain/
 │   ├── doc.go                       # existente
-│   ├── authorization.go             # NOVO: entidade Authorization, DuplicateKey, validação dos 19 campos,
+│   ├── authorization.go             # NOVO: entidade Authorization, DuplicateKey com MTI, validação dos 20 campos,
 │   │                                # TotalAuthorizationTimeout=2s, geração de authorization_id_response,
-│   │                                # conversão de centavos para decimal e MaskPAN
+│   │                                # helpers IsReversal/OriginalKey, conversão de centavos para decimal e MaskPAN
 │   ├── errors.go                    # NOVO: erros de validação, negócio, duplicidade e falhas de integração
 │   └── authorization_test.go        # NOVO: validações, chave, ID, valor, máscara de PAN
 ├── application/
@@ -154,6 +154,10 @@ docs/specs/platform.md               # ATUALIZAR: variáveis, schema, readiness 
 | Health checkers MySQL (`PingContext`) e SNS (`GetTopicAttributes` com contexto) registrados em `cmd/main.go` em `healthCheckers` | Atende FR-018/DC15; readiness já retorna 503 quando `ports.HealthChecker` falha. |
 | Erros de integração classificados em sentinelas de domínio: timeout/context deadline → `504`; indisponível/conexão/5xx → `503`; resposta inválida/4xx inesperado → `502`; falha SNS → `503`; falha interna → `500` | Atende FR-013/FR-017/DC9/DC10 sem vazar detalhes internos. |
 | Testes do adapter MySQL com driver fake em memória implementando `database/sql/driver` | Mantém suíte determinística sem novas dependências (constituição VI). |
+| `mti` obrigatório (`[0-9]{4}`) no domínio, persistido na coluna `mti`, incluído em `event_data` do SNS, nos payloads de PIN/antifraude e na chave de duplicidade `(rrn, stan, terminal_id, merchant_id, mti)` | Atende DC21, DC22 e DC25; permite que a reversão `0400` use o mesmo `rrn`/`stan`/`terminal_id`/`merchant_id` da original `0100` sem colidir na chave única. |
+| Reversão `0400` no caso de uso: após duplicidade, verifica existência da original `0100` (`ExistsByDuplicateKey` com `OriginalKey`), usa `card-api` com o PAN da requisição e chama `balances-api` com `BalanceBlockRequest.Reversal=true`; não chama PIN nem antifraude; original ausente → `201`/`05` | Atende FR-021, DC23 e US7; o cliente `balancesapi` troca os impactos para `available` CREDIT (sem regras) e `blocked` DEBIT (`consider_blocked_balance`). |
+| Merchant return `0100` com `processing_code=200000` segue o mesmo branch de autorização (qualquer MTI diferente de `0400`) | Atende FR-022, DC24 e US8 sem branch adicional; o `processing_code` continua sendo propagado ao `balances-api` e persistido. |
+| Evento SNS de reversão mantém `event_type` `authorization.approved` e leva `mti` em `event_data` | Mantém o contrato do tópico e permite ao consumidor distinguir `0100`/`0400` por `mti` (DC22, DC23). |
 
 ## Riscos e Mitigações
 
@@ -162,7 +166,8 @@ docs/specs/platform.md               # ATUALIZAR: variáveis, schema, readiness 
 | Transação MySQL aberta durante chamada ao SNS (decisão DC19) prender conexão/lock | Deadline total de 2s limita a duração; `context` propagado ao insert e ao publish; rollback garantido em qualquer erro/cancelamento; teste de deadline com publisher lento. |
 | Deadline expirar durante a publicação no SNS e deixar dúvida sobre entrega | Publicação recebe contexto com deadline; commit só ocorre após retorno de sucesso; se o contexto expirar, rollback e resposta `504`; comportamento validado com fake determinístico. |
 | Dados sensíveis vazarem em logs do `core-sdk` (body do request ou evento SNS) | `LogRequestBody=false` no logger da rota; publisher próprio sem logar payload; clientes HTTP sem log de body; testes e revisão de logs. |
-| Concorrência entre duas requisições com a mesma chave de duplicidade | Índice único `(rrn, stan, terminal_id, merchant_id)` e mapeamento do erro MySQL 1062 para `201`/`94`. |
+| Concorrência entre duas requisições com a mesma chave de duplicidade | Índice único `(rrn, stan, terminal_id, merchant_id, mti)` e mapeamento do erro MySQL 1062 para `201`/`94`. |
+| Reversão `0400` chegando antes da persistência da autorização original `0100` | O fluxo verifica a original após a duplicidade e responde `201`/`05` sem estornar nem persistir; a bandeira pode reenviar a reversão posteriormente (não há recusa persistida). |
 | Divergência de contrato com serviços externos/MockServer | Contratos documentados no `spec.md` e exercitados por testes `httptest`; expectativas do MockServer atualizadas na mesma alteração. |
 | Mutação do singleton `config.New()` vazar entre testes | Opções `With...` usadas apenas em testes isolados; seguir orientação do `AGENTS.md`; evitar chamadas concorrentes a `New` com opções. |
 | Timeout default `500ms` insuficiente para algum ambiente | Timeout configurável por variável de ambiente, sempre subordinado ao deadline total de 2s. |
@@ -177,7 +182,8 @@ docs/specs/platform.md               # ATUALIZAR: variáveis, schema, readiness 
 5. **Fase 4 — Caso de uso**: implementar `application/authorize.go` com ordem, deadline, integrações, geração de ID, transação insert→SNS→commit/rollback e mapeamento de erros; testes US1–US6 com fakes.
 6. **Fase 5 — Handler HTTP e composition root**: adaptar `server.go`, criar `authorization.go` com DTOs/deadline/mapeamento de status/corpo; atualizar `cmd/main.go` com adapters, use case e health checkers; testes do handler e ajuste de `server_test.go`.
 7. **Fase 6 — Contrato, infraestrutura e documentação**: criar `api/openapi.yaml`; atualizar `.env.example`, `docker-compose.yaml`, `scripts/k8s/configmap.yaml`, `scripts/docker/mockserver/expectations.json`, `README.md`, `AGENTS.md` e `docs/specs/platform.md`.
-8. **Fase 7 — Fechamento**: `go mod tidy`, revisão das dependências, `gofmt -l .`, `go test ./...`, `go build ./...`, `go vet ./...`, `make arch-check`, `docker compose config`, revisão de `SC-001`–`SC-009` e confirmação de que comportamento existente (health e middleware auth) permanece inalterado.
+8. **Fase 7 — Fechamento**: `go mod tidy`, revisão das dependências, `gofmt -l .`, `go test ./...`, `go build ./...`, `go vet ./...`, `make arch-check`, `docker compose config`, revisão de `SC-001`–`SC-012` e confirmação de que comportamento existente (health e middleware auth) permanece inalterado.
+9. **Fase 8 — Revisão MTI (2026-12-29)**: adicionar `mti` ao domínio (`AuthorizationInput`/`Authorization`, `DuplicateKey`, validação `[0-9]{4}`, constantes `MTIAuthorization`/`MTIReversal`, `IsReversal`/`OriginalKey`), portas (`BalanceBlockRequest.Reversal`), caso de uso (branch de reversão `0400` sem PIN/antifraude, merchant return `0100`/`200000` no fluxo padrão), handler DTO, clientes `pinauth`/`antifraud` (propagação de `mti`), `balancesapi` (impactos de estorno), repositório MySQL (`mti` na coluna/insert/consulta e unique key), publisher SNS (`event_data.mti`), DDL, OpenAPI, MockServer, README/AGENTS/platform e testes; atualizar spec/plan/tasks/refinement.
 
 ## Verificação
 
@@ -194,8 +200,8 @@ docker compose config >/dev/null
 
 Verificações focadas:
 
-- `go test ./internal/core/authorizer/...` cobre validação, chave de duplicidade, valor decimal, geração de ID, caso de uso e todos os cenários US1–US6.
-- `go test ./internal/adapters/...` cobre handler HTTP, clients com `httptest`, repositório MySQL com driver fake e publisher SNS.
+- `go test ./internal/core/authorizer/...` cobre validação (incluindo `mti`), chave de duplicidade com `mti`, valor decimal, geração de ID, caso de uso, cenários US1–US6 e US7/US8 (reversão `0400` aprovada/recusada/falha e merchant return `0100`/`200000`).
+- `go test ./internal/adapters/...` cobre handler HTTP (DTO com `mti`), clients com `httptest` (incluindo impactos de estorno no `balances-api` e `mti` em PIN/antifraude), repositório MySQL com driver fake (insert com `mti` e busca da original) e publisher SNS (`mti` em `event_data`).
 - `gofmt -l .` sem saída; `make arch-check` confirma que `internal/core` não importa adapters/infra.
 - `docker compose config` valida o YAML do Compose com as novas variáveis.
 - Revisão manual de `git diff --name-only` confirmando que só foram alterados arquivos de código/config/infra/docs previstos neste plano e na spec.

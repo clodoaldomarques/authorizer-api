@@ -23,7 +23,7 @@ Este diretório contém as especificações no formato do GitHub Spec Kit (`spec
 
 | ID | Capacidade | Status |
 |---|---|---|
-| [`001-autorizacao-de-transacao`](001-autorizacao-de-transacao/spec.md) | Autorização de transação (`POST /v1/authorizations`) | Implementada em 2026-12-27 (`spec.md`, `plan.md`, `tasks.md`) |
+| [`001-autorizacao-de-transacao`](001-autorizacao-de-transacao/spec.md) | Autorização de transação (`POST /v1/authorizations`), incluindo MTI `0400` (reversão) e merchant return `0100`/`200000` | Implementada em 2026-12-27; revisão MTI em 2026-12-29 (`spec.md`, `plan.md`, `tasks.md`) |
 
 ## Princípios que atravessam as capacidades
 

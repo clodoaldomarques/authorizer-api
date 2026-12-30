@@ -18,21 +18,35 @@ const (
 )
 
 type fakeRepo struct {
-	calls      *[]string
-	exists     bool
-	existsErr  error
-	beginErr   error
-	insertErr  error
-	commitErr  error
-	committed  []domain.Authorization
-	rolledBack bool
+	calls          *[]string
+	exists         bool
+	reversalExists bool
+	originalExists bool
+	originalSet    bool
+	queriedKeys    []domain.DuplicateKey
+	existsErr      error
+	beginErr       error
+	insertErr      error
+	commitErr      error
+	committed      []domain.Authorization
+	rolledBack     bool
 }
 
 func (r *fakeRepo) ExistsByDuplicateKey(ctx context.Context, key domain.DuplicateKey) (bool, error) {
 	if r.calls != nil {
 		*r.calls = append(*r.calls, "exists")
 	}
-	return r.exists, r.existsErr
+	r.queriedKeys = append(r.queriedKeys, key)
+	if r.existsErr != nil {
+		return false, r.existsErr
+	}
+	if key.MTI == domain.MTIReversal {
+		return r.reversalExists, nil
+	}
+	if key.MTI == domain.MTIAuthorization && r.originalSet {
+		return r.originalExists, nil
+	}
+	return r.exists, nil
 }
 
 func (r *fakeRepo) RunInTransaction(ctx context.Context, fn func(tx ports.Transaction) error) error {
@@ -186,6 +200,7 @@ func (f *fakePublisher) Publish(ctx context.Context, auth domain.Authorization, 
 func validAuthorizeInput() ports.AuthorizeInput {
 	return ports.AuthorizeInput{
 		AuthorizationInput: domain.AuthorizationInput{
+			MTI:                      "0100",
 			PAN:                      "4111111111111111",
 			ProcessingCode:           "003000",
 			TransactionAmount:        1234,
@@ -254,6 +269,7 @@ func TestAuthorizeApproved(t *testing.T) {
 	assert.Equal(t, "00", saved.ResponseCode)
 	assert.Equal(t, fixedTime, saved.CreatedAt)
 	assert.Equal(t, time.UTC, saved.CreatedAt.Location())
+	assert.Equal(t, "0100", saved.MTI)
 	assert.Equal(t, "4111111111111111", saved.PAN)
 	assert.Equal(t, int64(1234), saved.TransactionAmount)
 	assert.Equal(t, "003000", saved.ProcessingCode)
@@ -275,6 +291,205 @@ func TestAuthorizeApproved(t *testing.T) {
 		OrgID:          "TN-12345678",
 		Amount:         "12.34",
 	}, h.balance.gotReq)
+}
+
+func TestAuthorizeMerchantReturnUsesAuthorizationFlow(t *testing.T) {
+	h := newHarness()
+	input := validAuthorizeInput()
+	input.ProcessingCode = "200000"
+
+	result, err := h.uc.Authorize(context.Background(), input)
+
+	require.NoError(t, err)
+	assert.Equal(t, ports.AuthorizeResult{AuthorizationIDResponse: "ABC123", ResponseCode: "00"}, result)
+	assert.Equal(t, []string{"exists", "pin", "fraud", "card", "balance", "tx", "insert", "publish"}, *h.calls)
+	require.Len(t, h.repo.committed, 1)
+	saved := h.repo.committed[0]
+	assert.Equal(t, "0100", saved.MTI)
+	assert.Equal(t, "200000", saved.ProcessingCode)
+	assert.Equal(t, int64(1234), saved.TransactionAmount)
+	assert.Equal(t, ports.BalanceBlockRequest{
+		CorrelationID:  testCorrelationID,
+		ProcessingCode: "200000",
+		AccountID:      testAccountID,
+		OrgID:          "TN-12345678",
+		Amount:         "12.34",
+	}, h.balance.gotReq)
+}
+
+func TestAuthorizeReversalApproved(t *testing.T) {
+	h := newHarness()
+	h.repo.originalSet = true
+	h.repo.originalExists = true
+	input := validAuthorizeInput()
+	input.MTI = domain.MTIReversal
+
+	result, err := h.uc.Authorize(context.Background(), input)
+
+	require.NoError(t, err)
+	assert.Equal(t, ports.AuthorizeResult{AuthorizationIDResponse: "ABC123", ResponseCode: "00"}, result)
+	assert.Equal(t, []string{"exists", "exists", "card", "balance", "tx", "insert", "publish"}, *h.calls)
+	require.Len(t, h.repo.queriedKeys, 2)
+	assert.Equal(t, domain.MTIReversal, h.repo.queriedKeys[0].MTI)
+	assert.Equal(t, domain.MTIAuthorization, h.repo.queriedKeys[1].MTI)
+	assert.Equal(t, input.RRN, h.repo.queriedKeys[1].RRN)
+	assert.Equal(t, input.STAN, h.repo.queriedKeys[1].STAN)
+	assert.Equal(t, input.TerminalID, h.repo.queriedKeys[1].TerminalID)
+	assert.Equal(t, input.MerchantID, h.repo.queriedKeys[1].MerchantID)
+
+	require.Len(t, h.repo.committed, 1)
+	saved := h.repo.committed[0]
+	assert.Equal(t, domain.MTIReversal, saved.MTI)
+	assert.Equal(t, "ABC123", saved.AuthorizationIDResponse)
+	assert.Equal(t, "00", saved.ResponseCode)
+
+	require.Len(t, h.publisher.published, 1)
+	assert.Equal(t, domain.MTIReversal, h.publisher.published[0].MTI)
+	assert.Equal(t, ports.RequestMetadata{CID: "cid-123", Tenant: "TN-12345678"}, h.publisher.metas[0])
+	assert.Equal(t, ports.BalanceBlockRequest{
+		CorrelationID:  testCorrelationID,
+		ProcessingCode: "003000",
+		AccountID:      testAccountID,
+		OrgID:          "TN-12345678",
+		Amount:         "12.34",
+		Reversal:       true,
+	}, h.balance.gotReq)
+	assert.Equal(t, ports.RequestMetadata{CID: "cid-123", Tenant: "TN-12345678"}, h.card.gotMeta)
+	assert.Equal(t, ports.RequestMetadata{CID: "cid-123", Tenant: "TN-12345678"}, h.balance.gotMeta)
+}
+
+func TestAuthorizeReversalRefusals(t *testing.T) {
+	t.Run("original not found", func(t *testing.T) {
+		h := newHarness()
+		h.repo.originalSet = true
+		h.repo.originalExists = false
+		input := validAuthorizeInput()
+		input.MTI = domain.MTIReversal
+
+		result, err := h.uc.Authorize(context.Background(), input)
+
+		require.NoError(t, err)
+		assert.Equal(t, ports.AuthorizeResult{ResponseCode: "05"}, result)
+		assert.Equal(t, []string{"exists", "exists"}, *h.calls)
+		assert.Empty(t, h.repo.committed)
+		assert.Empty(t, h.publisher.published)
+	})
+
+	t.Run("duplicate reversal", func(t *testing.T) {
+		h := newHarness()
+		h.repo.reversalExists = true
+		input := validAuthorizeInput()
+		input.MTI = domain.MTIReversal
+
+		result, err := h.uc.Authorize(context.Background(), input)
+
+		require.NoError(t, err)
+		assert.Equal(t, ports.AuthorizeResult{ResponseCode: "94"}, result)
+		assert.Equal(t, []string{"exists"}, *h.calls)
+		assert.Empty(t, h.repo.committed)
+		assert.Empty(t, h.publisher.published)
+	})
+
+	t.Run("card not found", func(t *testing.T) {
+		h := newHarness()
+		h.repo.originalSet = true
+		h.repo.originalExists = true
+		h.card.err = domain.ErrCardNotFound
+		input := validAuthorizeInput()
+		input.MTI = domain.MTIReversal
+
+		result, err := h.uc.Authorize(context.Background(), input)
+
+		require.NoError(t, err)
+		assert.Equal(t, ports.AuthorizeResult{ResponseCode: "05"}, result)
+		assert.Equal(t, []string{"exists", "exists", "card"}, *h.calls)
+		assert.Empty(t, h.repo.committed)
+		assert.Empty(t, h.publisher.published)
+	})
+
+	t.Run("insufficient blocked balance", func(t *testing.T) {
+		h := newHarness()
+		h.repo.originalSet = true
+		h.repo.originalExists = true
+		h.balance.err = domain.ErrInsufficientBalance
+		input := validAuthorizeInput()
+		input.MTI = domain.MTIReversal
+
+		result, err := h.uc.Authorize(context.Background(), input)
+
+		require.NoError(t, err)
+		assert.Equal(t, ports.AuthorizeResult{ResponseCode: "51"}, result)
+		assert.Equal(t, []string{"exists", "exists", "card", "balance"}, *h.calls)
+		assert.Empty(t, h.repo.committed)
+		assert.Empty(t, h.publisher.published)
+	})
+}
+
+func TestAuthorizeReversalFailures(t *testing.T) {
+	t.Run("original lookup database error", func(t *testing.T) {
+		h := newHarness()
+		h.repo.originalSet = true
+		h.repo.existsErr = errors.New("db down")
+		input := validAuthorizeInput()
+		input.MTI = domain.MTIReversal
+
+		result, err := h.uc.Authorize(context.Background(), input)
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, domain.ErrInternal)
+		assert.Equal(t, ports.AuthorizeResult{}, result)
+		assert.Equal(t, []string{"exists"}, *h.calls)
+	})
+
+	t.Run("reversal card integration failure", func(t *testing.T) {
+		h := newHarness()
+		h.repo.originalSet = true
+		h.repo.originalExists = true
+		h.card.err = domain.ErrDependencyTimeout
+		input := validAuthorizeInput()
+		input.MTI = domain.MTIReversal
+
+		result, err := h.uc.Authorize(context.Background(), input)
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, domain.ErrDependencyTimeout)
+		assert.Equal(t, ports.AuthorizeResult{}, result)
+		assert.Equal(t, []string{"exists", "exists", "card"}, *h.calls)
+	})
+
+	t.Run("reversal balance integration failure", func(t *testing.T) {
+		h := newHarness()
+		h.repo.originalSet = true
+		h.repo.originalExists = true
+		h.balance.err = domain.ErrDependencyUnavailable
+		input := validAuthorizeInput()
+		input.MTI = domain.MTIReversal
+
+		result, err := h.uc.Authorize(context.Background(), input)
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, domain.ErrDependencyUnavailable)
+		assert.Equal(t, ports.AuthorizeResult{}, result)
+		assert.Equal(t, []string{"exists", "exists", "card", "balance"}, *h.calls)
+	})
+
+	t.Run("reversal insert race", func(t *testing.T) {
+		h := newHarness()
+		h.repo.originalSet = true
+		h.repo.originalExists = true
+		h.repo.insertErr = domain.ErrDuplicate
+		input := validAuthorizeInput()
+		input.MTI = domain.MTIReversal
+
+		result, err := h.uc.Authorize(context.Background(), input)
+
+		require.NoError(t, err)
+		assert.Equal(t, ports.AuthorizeResult{ResponseCode: "94"}, result)
+		assert.Equal(t, []string{"exists", "exists", "card", "balance", "tx", "insert"}, *h.calls)
+		assert.True(t, h.repo.rolledBack)
+		assert.Empty(t, h.repo.committed)
+		assert.Empty(t, h.publisher.published)
+	})
 }
 
 func TestAuthorizeValidationFailureHasNoSideEffects(t *testing.T) {

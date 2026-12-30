@@ -36,16 +36,18 @@ type CardAccountLookup interface {
 }
 
 // BalanceBlockRequest carries the data needed to block the transaction amount
-// in balances-api.
+// in balances-api, or to reverse a previous block when Reversal is true.
 type BalanceBlockRequest struct {
 	CorrelationID  string
 	ProcessingCode string
 	AccountID      string
 	OrgID          string
 	Amount         string
+	Reversal       bool
 }
 
-// BalanceBlocker applies the available -> blocked transfer in balances-api.
+// BalanceBlocker applies the available -> blocked transfer (or its reversal)
+// in balances-api.
 type BalanceBlocker interface {
 	Block(ctx context.Context, req BalanceBlockRequest, meta RequestMetadata) error
 }

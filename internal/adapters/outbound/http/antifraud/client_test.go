@@ -16,6 +16,7 @@ import (
 
 func sampleAuth() domain.Authorization {
 	return domain.Authorization{
+		MTI:                      "0100",
 		PAN:                      "4111111111111111",
 		ProcessingCode:           "003000",
 		TransactionAmount:        1234,
@@ -37,6 +38,7 @@ func sampleAuth() domain.Authorization {
 var sampleMeta = ports.RequestMetadata{CID: "cid-2", Tenant: "TN-12345678"}
 
 type fraudBody struct {
+	MTI                      string `json:"mti"`
 	PAN                      string `json:"pan"`
 	ProcessingCode           string `json:"processing_code"`
 	TransactionAmount        int64  `json:"transaction_amount"`
@@ -86,6 +88,7 @@ func TestEvaluateFraud(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.approved, approved)
 			assert.Equal(t, fraudBody{
+				MTI:                      "0100",
 				PAN:                      "4111111111111111",
 				ProcessingCode:           "003000",
 				TransactionAmount:        1234,

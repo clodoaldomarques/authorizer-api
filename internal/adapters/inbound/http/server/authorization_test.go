@@ -33,6 +33,7 @@ func (f *fakeAuthorize) Authorize(ctx context.Context, input ports.AuthorizeInpu
 
 func validRequestBody() map[string]any {
 	return map[string]any{
+		"mti":                         "0100",
 		"pan":                         "4111111111111111",
 		"processing_code":             "003000",
 		"transaction_amount":          1234,
@@ -91,6 +92,7 @@ func TestAuthorize_Approved(t *testing.T) {
 	require.Equal(t, 1, uc.calls)
 	assert.Equal(t, "cid-123", uc.input.XCID)
 	assert.Equal(t, "TN-12345678", uc.input.XTenant)
+	assert.Equal(t, "0100", uc.input.MTI)
 	assert.Equal(t, "4111111111111111", uc.input.PAN)
 	assert.Equal(t, "003000", uc.input.ProcessingCode)
 	assert.Equal(t, int64(1234), uc.input.TransactionAmount)

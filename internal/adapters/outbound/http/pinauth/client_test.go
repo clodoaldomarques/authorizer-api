@@ -16,6 +16,7 @@ import (
 
 func sampleAuth() domain.Authorization {
 	return domain.Authorization{
+		MTI:                     "0100",
 		PAN:                     "4111111111111111",
 		PinData:                 "ABCDEF0123456789",
 		CardSequenceNumber:      "001",
@@ -58,6 +59,7 @@ func TestAuthenticatePIN(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.approved, approved)
 			assert.Equal(t, body{
+				MTI:                     "0100",
 				PAN:                     "4111111111111111",
 				PinData:                 "ABCDEF0123456789",
 				CardSequenceNumber:      "001",
@@ -69,6 +71,7 @@ func TestAuthenticatePIN(t *testing.T) {
 }
 
 type body struct {
+	MTI                     string `json:"mti"`
 	PAN                     string `json:"pan"`
 	PinData                 string `json:"pin_data"`
 	CardSequenceNumber      string `json:"card_sequence_number"`

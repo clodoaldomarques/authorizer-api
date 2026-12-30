@@ -93,36 +93,57 @@ func (uc *AuthorizeUseCase) Authorize(ctx context.Context, input ports.Authorize
 		return refuse(domain.ResponseCodeDuplicate)
 	}
 
-	if err := contextError(ctx); err != nil {
-		return fail(err)
-	}
-	pinSpan, stepCtx := tracer.NewSpanFromContext(ctx, "AuthorizeUseCase::AuthenticatePIN", businessAttributes(input))
-	approved, err := uc.pin.AuthenticatePIN(stepCtx, auth, meta)
-	if err != nil {
-		pinSpan.SetError(err)
+	if auth.IsReversal() {
+		if err := contextError(ctx); err != nil {
+			return fail(err)
+		}
+		originalSpan, stepCtx := tracer.NewSpanFromContext(ctx, "AuthorizeUseCase::FindOriginal", businessAttributes(input))
+		found, err := uc.repo.ExistsByDuplicateKey(stepCtx, auth.OriginalKey())
+		if err != nil {
+			originalSpan.SetError(err)
+			originalSpan.End()
+			if isTimeout(stepCtx, err) {
+				return fail(domain.ErrDependencyTimeout)
+			}
+			return fail(fmt.Errorf("%w: %v", domain.ErrInternal, err))
+		}
+		originalSpan.AddAttributes(map[string]any{"original_found": found})
+		originalSpan.End()
+		if !found {
+			return refuse(domain.ResponseCodeDenied)
+		}
+	} else {
+		if err := contextError(ctx); err != nil {
+			return fail(err)
+		}
+		pinSpan, stepCtx := tracer.NewSpanFromContext(ctx, "AuthorizeUseCase::AuthenticatePIN", businessAttributes(input))
+		approved, err := uc.pin.AuthenticatePIN(stepCtx, auth, meta)
+		if err != nil {
+			pinSpan.SetError(err)
+			pinSpan.End()
+			return fail(classifyIntegrationError(stepCtx, err))
+		}
+		pinSpan.AddAttributes(map[string]any{"approved": approved})
 		pinSpan.End()
-		return fail(classifyIntegrationError(stepCtx, err))
-	}
-	pinSpan.AddAttributes(map[string]any{"approved": approved})
-	pinSpan.End()
-	if !approved {
-		return refuse(domain.ResponseCodeInvalidPIN)
-	}
+		if !approved {
+			return refuse(domain.ResponseCodeInvalidPIN)
+		}
 
-	if err := contextError(ctx); err != nil {
-		return fail(err)
-	}
-	fraudSpan, stepCtx := tracer.NewSpanFromContext(ctx, "AuthorizeUseCase::EvaluateFraud", businessAttributes(input))
-	approved, err = uc.fraud.EvaluateFraud(stepCtx, auth, meta)
-	if err != nil {
-		fraudSpan.SetError(err)
+		if err := contextError(ctx); err != nil {
+			return fail(err)
+		}
+		fraudSpan, stepCtx := tracer.NewSpanFromContext(ctx, "AuthorizeUseCase::EvaluateFraud", businessAttributes(input))
+		approved, err = uc.fraud.EvaluateFraud(stepCtx, auth, meta)
+		if err != nil {
+			fraudSpan.SetError(err)
+			fraudSpan.End()
+			return fail(classifyIntegrationError(stepCtx, err))
+		}
+		fraudSpan.AddAttributes(map[string]any{"approved": approved})
 		fraudSpan.End()
-		return fail(classifyIntegrationError(stepCtx, err))
-	}
-	fraudSpan.AddAttributes(map[string]any{"approved": approved})
-	fraudSpan.End()
-	if !approved {
-		return refuse(domain.ResponseCodeDenied)
+		if !approved {
+			return refuse(domain.ResponseCodeDenied)
+		}
 	}
 
 	if err := contextError(ctx); err != nil {
@@ -153,6 +174,7 @@ func (uc *AuthorizeUseCase) Authorize(ctx context.Context, input ports.Authorize
 		AccountID:      accountID,
 		OrgID:          meta.Tenant,
 		Amount:         auth.AmountBRLString(),
+		Reversal:       auth.IsReversal(),
 	}, meta)
 	if err != nil {
 		balanceSpan.SetError(err)
@@ -234,6 +256,7 @@ func (uc *AuthorizeUseCase) Authorize(ctx context.Context, input ports.Authorize
 
 func businessAttributes(input ports.AuthorizeInput) map[string]any {
 	return map[string]any{
+		"mti":         input.MTI,
 		"rrn":         input.RRN,
 		"stan":        input.STAN,
 		"terminal_id": input.TerminalID,
@@ -283,6 +306,7 @@ func (uc *AuthorizeUseCase) logProcessed(ctx context.Context, input ports.Author
 	logger.Info(ctx, "authorization processed", logger.Fields{
 		"x_cid":         meta.CID,
 		"x_tenant":      meta.Tenant,
+		"mti":           input.MTI,
 		"rrn":           input.RRN,
 		"stan":          input.STAN,
 		"response_code": responseCode,
@@ -293,6 +317,7 @@ func (uc *AuthorizeUseCase) logError(ctx context.Context, input ports.AuthorizeI
 	logger.Error(ctx, "authorization failed", logger.Fields{
 		"x_cid":    meta.CID,
 		"x_tenant": meta.Tenant,
+		"mti":      input.MTI,
 		"rrn":      input.RRN,
 		"stan":     input.STAN,
 		"error":    err.Error(),

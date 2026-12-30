@@ -47,25 +47,42 @@ type errorResponse struct {
 }
 
 func (c *Client) Block(ctx context.Context, req ports.BalanceBlockRequest, meta ports.RequestMetadata) error {
+	impacts := []impact{
+		{
+			Balance:   "available",
+			Operation: "DEBIT",
+			Amount:    req.Amount,
+			Rules:     []string{"consider_available_balance"},
+		},
+		{
+			Balance:   "blocked",
+			Operation: "CREDIT",
+			Amount:    req.Amount,
+			Rules:     []string{},
+		},
+	}
+	if req.Reversal {
+		impacts = []impact{
+			{
+				Balance:   "available",
+				Operation: "CREDIT",
+				Amount:    req.Amount,
+				Rules:     []string{},
+			},
+			{
+				Balance:   "blocked",
+				Operation: "DEBIT",
+				Amount:    req.Amount,
+				Rules:     []string{"consider_blocked_balance"},
+			},
+		}
+	}
 	status, raw, err := c.http.PostJSON(ctx, path, meta.CID, meta.Tenant, entryRequest{
 		CorrelationID:  req.CorrelationID,
 		ProcessingCode: req.ProcessingCode,
 		AccountID:      req.AccountID,
 		OrgID:          req.OrgID,
-		Impacts: []impact{
-			{
-				Balance:   "available",
-				Operation: "DEBIT",
-				Amount:    req.Amount,
-				Rules:     []string{"consider_available_balance"},
-			},
-			{
-				Balance:   "blocked",
-				Operation: "CREDIT",
-				Amount:    req.Amount,
-				Rules:     []string{},
-			},
-		},
+		Impacts:        impacts,
 	})
 	if err != nil {
 		return err

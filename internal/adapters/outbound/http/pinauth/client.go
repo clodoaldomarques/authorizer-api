@@ -24,6 +24,7 @@ func New(baseURL string, timeout time.Duration) *Client {
 }
 
 type pinRequest struct {
+	MTI                     string `json:"mti"`
 	PAN                     string `json:"pan"`
 	PinData                 string `json:"pin_data"`
 	CardSequenceNumber      string `json:"card_sequence_number"`
@@ -37,6 +38,7 @@ type pinResponse struct {
 
 func (c *Client) AuthenticatePIN(ctx context.Context, auth domain.Authorization, meta ports.RequestMetadata) (bool, error) {
 	status, raw, err := c.http.PostJSON(ctx, path, meta.CID, meta.Tenant, pinRequest{
+		MTI:                     auth.MTI,
 		PAN:                     auth.PAN,
 		PinData:                 auth.PinData,
 		CardSequenceNumber:      auth.CardSequenceNumber,

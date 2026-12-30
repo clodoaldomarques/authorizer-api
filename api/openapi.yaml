@@ -6,11 +6,15 @@ info:
   description: >-
     Contrato HTTP do authorizer-api derivado da spec
     001-autorizacao-de-transacao. O endpoint POST /v1/authorizations valida os
-    19 campos da requisição, consulta duplicidade, executa PIN, antifraude,
-    card-api e balances-api em sequência, persiste a autorização aprovada em
-    transação e publica o evento authorization.approved no SNS. Erros seguem o
-    envelope {error}. Campos sensíveis (PAN, PIN block, Track 2 e ICC/EMV) não
-    são expostos em logs nem em respostas de erro.
+    20 campos da requisição (incluindo mti), consulta duplicidade por mti + rrn
+    + stan + terminal_id + merchant_id e trata o MTI: 0100 (incluindo merchant
+    return com processing_code 200000) executa PIN, antifraude, card-api e
+    balances-api em sequência; 0400 (reversão) localiza a autorização original
+    0100, não chama PIN nem antifraude e estorna available CREDIT / blocked
+    DEBIT no balances-api. Nos dois casos há persistência transacional e
+    publicação do evento authorization.approved no SNS. Erros seguem o envelope
+    {error}. Campos sensíveis (PAN, PIN block, Track 2 e ICC/EMV) não são
+    expostos em logs nem em respostas de erro.
   contact:
     name: Clodoaldo Marques
     url: https://github.com/clodoaldomarques/authorizer-api
@@ -60,11 +64,16 @@ paths:
       operationId: authorizeTransaction
       summary: Autoriza uma transação
       description: >-
-        Valida os 19 campos obrigatórios, verifica duplicidade por
-        (rrn, stan, terminal_id, merchant_id), autentica o PIN, avalia
-        antifraude, consulta o account_id no card-api, bloqueia o valor no
-        balances-api, persiste a autorização aprovada em transação, publica o
-        evento authorization.approved no SNS e faz commit somente após o SNS.
+        Valida os 20 campos obrigatórios (incluindo mti com 4 dígitos),
+        verifica duplicidade por (rrn, stan, terminal_id, merchant_id, mti),
+        autentica o PIN, avalia antifraude, consulta o account_id no card-api,
+        bloqueia o valor no balances-api, persiste a autorização aprovada em
+        transação, publica o evento authorization.approved no SNS e faz commit
+        somente após o SNS. Para mti=0400 (reversão), exige a autorização
+        original (mti=0100 com o mesmo rrn, stan, terminal_id e merchant_id;
+        ausente → 201/05), não chama PIN nem antifraude e estorna no
+        balances-api com available CREDIT e blocked DEBIT. O merchant return
+        mti=0100 com processing_code=200000 segue o fluxo normal de autorização.
         O deadline total é fixo em 2 segundos. Aprovações e recusas de negócio
         respondem 201; na aprovação o authorization_id_response é retornado,
         nas recusas apenas response_code.
@@ -78,6 +87,7 @@ paths:
             schema:
               $ref: '#/components/schemas/AuthorizationRequest'
             example:
+              mti: '0100'
               pan: '4111111111111111'
               processing_code: '003000'
               transaction_amount: 1234
@@ -100,8 +110,10 @@ paths:
       responses:
         '201':
           description: >-
-            Aprovada (com authorization_id_response e response_code 00) ou
-            recusa de negócio (apenas response_code 55, 05, 51 ou 94).
+            Aprovada, incluindo reversão aceita (com authorization_id_response
+            e response_code 00), ou recusa de negócio (apenas response_code 55,
+            05, 51 ou 94; 05 também quando a autorização original da reversão
+            não existe).
           content:
             application/json:
               schema:
@@ -122,6 +134,10 @@ paths:
                     response_code: '05'
                 cardNotFound:
                   summary: Cartão não encontrado
+                  value:
+                    response_code: '05'
+                originalNotFound:
+                  summary: Autorização original não encontrada (reversão 0400)
                   value:
                     response_code: '05'
                 insufficientBalance:
@@ -233,6 +249,7 @@ components:
       type: object
       additionalProperties: false
       required:
+        - mti
         - pan
         - processing_code
         - transaction_amount
@@ -253,6 +270,14 @@ components:
         - pin_data
         - icc_emv_system_related_data
       properties:
+        mti:
+          type: string
+          pattern: '^[0-9]{4}$'
+          description: >-
+            Message Type Indicator com 4 dígitos. 0400 identifica reversão do
+            bloqueio; 0100 com processing_code 200000 identifica merchant
+            return (mesmo fluxo da autorização).
+          example: '0100'
         pan:
           type: string
           minLength: 1
@@ -335,7 +360,7 @@ components:
         authorization_id_response:
           type: string
           pattern: '^[A-Z0-9]{6}$'
-          description: Presente apenas na aprovação (response_code 00).
+          description: Presente apenas na aprovação ou reversão aceita (response_code 00).
         response_code:
           type: string
           enum:

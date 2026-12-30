@@ -6,19 +6,19 @@
 
 **Repo**: `github.com/clodoaldomarques/authorizer-api`
 
-**Status**: Especificada — pronta para implementação
+**Status**: Implementada — inclui revisão MTI (`0100`/`0400`, merchant return `0100`/`200000`) de 2026-12-29
 
 **Entrada**: `docs/plan/001-autorizacao-de-transacao/refinement.md`; `docs/specs/constitution.md`; `docs/specs/platform.md`; `docs/stories/001-autorizacao-de-transacao.md`; `docs/specs/README.md`; `go.mod`; `config/config.go`; `cmd/main.go`; `internal/adapters/inbound/http/server/server.go`; `scripts/sql/init.sql`; contrato externo `/home/clodoaldo/Projects/balances-api/api/openapi.yaml` (referenciado nas decisões complementares).
 
-> **Escopo**: esta spec cobre o recebimento, validação, orquestração das integrações, persistência e publicação do evento de uma autorização de transação, além da resposta à bandeira dentro do limite total de 2 segundos. Não cobre clearing, captura, estorno, cancelamento, consulta de autorizações, cadastro de cartões/lojistas/terminais nem interface visual. O plano está em [`plan.md`](plan.md) e as tarefas em [`tasks.md`](tasks.md).
+> **Escopo**: esta spec cobre o recebimento, validação, orquestração das integrações, persistência e publicação do evento de uma autorização de transação, incluindo reversão por MTI `0400` e merchant return por MTI `0100` com `processing_code` `200000`, além da resposta à bandeira dentro do limite total de 2 segundos. Não cobre clearing, captura, cancelamento, consulta de autorizações, cadastro de cartões/lojistas/terminais nem interface visual. O plano está em [`plan.md`](plan.md) e as tarefas em [`tasks.md`](tasks.md).
 
 ## Contexto e Escopo
 
 ### Finalidade
 
-A bandeira envia uma requisição completa de autorização em JSON para o `authorizer-api`. O serviço valida os campos, verifica duplicidade, autentica o PIN, avalia risco antifraude, obtém o `account_id` do cartão no `card-api`, bloqueia o valor no `balances-api`, grava a autorização aprovada na tabela `authorizations`, publica o evento no tópico SNS configurado e responde `201` com `authorization_id_response` e `response_code` `00`.
+A bandeira envia uma requisição completa de autorização em JSON para o `authorizer-api`, identificando o tipo de mensagem pelo `mti`. Para autorizações (`mti` `0100`, inclusive merchant return com `processing_code` `200000`), o serviço valida os 20 campos, verifica duplicidade por `mti` + `rrn` + `stan` + `terminal_id` + `merchant_id`, autentica o PIN, avalia risco antifraude, obtém o `account_id` do cartão no `card-api`, bloqueia o valor no `balances-api`, grava a autorização aprovada, publica o evento no tópico SNS configurado e responde `201` com `authorization_id_response` e `response_code` `00`. Para reversão (`mti` `0400`), o serviço valida os campos e duplicidade, localiza a autorização original (`mti` `0100` com o mesmo `rrn`, `stan`, `terminal_id` e `merchant_id`), obtém o `account_id` no `card-api`, estorna o valor no `balances-api` (`available` CREDIT e `blocked` DEBIT), grava a reversão e publica o evento, sem chamar PIN nem antifraude.
 
-Resultado esperado: uma autorização aprovada é gravada na base, gera exatamente um evento no tópico SNS e retorna HTTP `201` com `authorization_id_response` de 6 caracteres e `response_code` `00`, tudo concluído em até 2 segundos. Recusas de negócio retornam HTTP `201` com o `response_code` correspondente e sem efeitos colaterais; falhas de validação retornam `400`; falhas técnicas e timeout retornam `5xx`, também sem gravar autorização nem publicar evento.
+Resultado esperado: uma autorização aprovada ou reversão aceita é gravada na base, gera exatamente um evento no tópico SNS e retorna HTTP `201` com `authorization_id_response` de 6 caracteres e `response_code` `00`, tudo concluído em até 2 segundos. Recusas de negócio retornam HTTP `201` com o `response_code` correspondente e sem efeitos colaterais (reversão sem original existente → `05`); falhas de validação retornam `400`; falhas técnicas e timeout retornam `5xx`, também sem gravar autorização nem publicar evento.
 
 ### Fronteiras do sistema
 
@@ -36,19 +36,19 @@ flowchart LR
 ### Responsabilidades
 
 - Expor `POST /v1/authorizations` atrás do middleware de autenticação existente (`x-tenant` obrigatório).
-- Validar presença, formatos e tamanhos dos 19 campos de entrada.
-- Rejeitar requisições duplicadas pela combinação `rrn` + `stan` + `terminal_id` + `merchant_id`.
-- Orquestrar sequencialmente as integrações `autenticação do PIN` → `antifraude` → `card-api` → `balances-api`.
-- Gerar o `authorization_id_response` na aprovação.
-- Persistir a autorização aprovada em transação MySQL e publicar o evento SNS antes do commit.
+- Validar presença, formatos e tamanhos dos 20 campos de entrada, incluindo `mti` (`[0-9]{4}`).
+- Rejeitar requisições duplicadas pela combinação `rrn` + `stan` + `terminal_id` + `merchant_id` + `mti`.
+- Orquestrar sequencialmente as integrações: para `mti` diferente de `0400`, `autenticação do PIN` → `antifraude` → `card-api` → `balances-api` (bloqueio); para reversão `0400`, localizar autorização original `0100` → `card-api` → `balances-api` (estorno), sem PIN nem antifraude.
+- Gerar o `authorization_id_response` na aprovação e na reversão aceita.
+- Persistir a autorização aprovada ou reversão em transação MySQL e publicar o evento SNS antes do commit.
 - Responder à bandeira dentro do deadline total de 2 segundos.
 - Propagar `x-cid` e `x-tenant`, registrar spans/logs sem dados sensíveis e expor readiness de MySQL e SNS.
 
 ### Fora do escopo
 
 - Processamento do clearing (a movimentação definitiva do valor bloqueado ocorre no clearing).
-- Captura, estorno, cancelamento e consulta de autorizações.
-- Idempotência com reaproveitamento de autorização existente (duplicatas são rejeitadas com `response_code` `94`).
+- Captura, cancelamento e consulta de autorizações; estorno financeiro além da reversão de bloqueio via MTI `0400`.
+- Idempotência com reaproveitamento de autorização existente (duplicatas por `rrn` + `stan` + `terminal_id` + `merchant_id` + `mti` são rejeitadas com `response_code` `94`).
 - Interface visual/UI e cadastro de lojistas, terminais ou cartões.
 - Integração real com emissor; o `authorization_id_response` é gerado pelo próprio `authorizer-api`.
 
@@ -71,6 +71,9 @@ flowchart LR
 | Termo | Significado neste projeto |
 |---|---|
 | Autorização | Requisição de aprovação de transação enviada pela bandeira. |
+| MTI | Message Type Indicator com 4 dígitos (`[0-9]{4}`); `0400` identifica reversão e `0100` identifica requisição de autorização (incluindo merchant return com `processing_code` `200000`). |
+| Reversão (`0400`) | Fluxo que localiza a autorização original `0100` e estorna o bloqueio no `balances-api` (`available` CREDIT e `blocked` DEBIT), sem PIN nem antifraude. |
+| Merchant return (`0100`/`200000`) | Devolução comercial identificada por `mti=0100` e `processing_code=200000`; segue o mesmo fluxo completo de autorização. |
 | PAN | Primary Account Number; número do cartão ou token de rede. |
 | PIN Block (`pin_data`) | Bloco criptografado da senha digitada no terminal. |
 | Track 2 (`track_2_data`) | Dados equivalentes à trilha magnética 2. |
@@ -86,7 +89,7 @@ flowchart LR
 | `response_code` | Código de 2 dígitos do resultado: `00`, `05`, `51`, `55`, `94`. |
 | `correlation_id` | UUID idempotente enviado ao `balances-api` no lançamento. |
 | Deadline total | Limite de 2 segundos contados do recebimento da requisição até a resposta ao cliente. |
-| Duplicidade | Existência prévia de autorização aprovada com o mesmo `rrn` + `stan` + `terminal_id` + `merchant_id`. |
+| Duplicidade | Existência prévia de autorização aprovada ou reversão com a mesma combinação `rrn` + `stan` + `terminal_id` + `merchant_id` + `mti`. |
 
 ## Cenários de Usuário e Testes *(obrigatório)*
 
@@ -139,13 +142,14 @@ Como bandeira, quero que uma requisição repetida seja rejeitada sem repetir ef
 
 **Por que esta prioridade**: evita duplicidade de autorizações, bloqueios e eventos para a mesma transação.
 
-**Teste independente**: enviar requisição com combinação `rrn` + `stan` + `terminal_id` + `merchant_id` já existente e simular corrida no índice único.
+**Teste independente**: enviar requisição com combinação `rrn` + `stan` + `terminal_id` + `merchant_id` + `mti` já existente e simular corrida no índice único.
 
 **Cenários de aceitação**:
 
-1. **Dado** que já existe autorização aprovada com a mesma combinação `rrn` + `stan` + `terminal_id` + `merchant_id`, **Quando** uma nova requisição chega, **Então** o sistema responde HTTP `201` com `response_code` `94`, sem `authorization_id_response`, sem chamar os serviços externos, sem gravar nova autorização e sem publicar evento.
+1. **Dado** que já existe autorização aprovada com a mesma combinação `rrn` + `stan` + `terminal_id` + `merchant_id` + `mti`, **Quando** uma nova requisição chega, **Então** o sistema responde HTTP `201` com `response_code` `94`, sem `authorization_id_response`, sem chamar os serviços externos, sem gravar nova autorização e sem publicar evento.
 2. **Dado** que duas requisições com a mesma chave passam pela verificação prévia simultaneamente, **Quando** a segunda inserção viola o índice único no banco, **Então** a resposta é HTTP `201` com `response_code` `94`, sem chamar novamente os serviços e sem publicar evento.
 3. **Dado** que uma tentativa anterior foi recusada (não persistida), **Quando** uma nova requisição com a mesma chave chega, **Então** ela não é considerada duplicata e é processada normalmente.
+4. **Dado** uma autorização original `0100` existente, **Quando** chega uma reversão `0400` com o mesmo `rrn` + `stan` + `terminal_id` + `merchant_id`, **Então** ela não é considerada duplicata da original, podendo ser processada; uma segunda reversão `0400` com a mesma chave é rejeitada com `94`.
 
 ### US5 — Falhas técnicas em serviços externos (Prioridade: P1)
 
@@ -176,11 +180,41 @@ Como bandeira, quero que a autorização seja concluída em até 2 segundos e, s
 1. **Dado** um processamento que conclui todas as etapas em até 2 segundos, **Quando** a autorização é processada, **Então** a resposta é enviada dentro do limite de 2 segundos.
 2. **Dado** um processamento que excede o limite total de 2 segundos (ex.: chamada externa lenta), **Quando** o limite é atingido, **Então** o `authorizer-api` responde HTTP `504` com `{"error":"dependency timeout"}`, interrompe/cancela o processamento, reverte a transação se houver e não grava autorização nem publica evento; a bandeira responde ao cliente por conta própria.
 
+### US7 — Reversão do bloqueio (MTI 0400) (Prioridade: P1)
+
+Como bandeira, quero enviar uma reversão `0400` para desfazer o bloqueio de uma autorização original sem repetir validações de PIN e antifraude.
+
+**Por que esta prioridade**: o MTI define o comportamento da mensagem e a reversão precisa estornar o saldo bloqueado.
+
+**Teste independente**: payload válido com `mti=0400` e autorização original `0100` simulada; verificar ausência de chamadas de PIN/antifraude, estorno no `balances-api`, persistência e evento.
+
+**Cenários de aceitação**:
+
+1. **Dado** payload válido com `mti=0400`, não duplicado, e autorização original `0100` existente com o mesmo `rrn`/`stan`/`terminal_id`/`merchant_id`, **Quando** a requisição é processada, **Então** o sistema valida campos e duplicidade, consulta o `card-api`, envia ao `balances-api` os impactos `available` CREDIT e `blocked` DEBIT com `consider_blocked_balance` no DEBIT, não chama PIN nem antifraude, persiste a reversão com `mti` `0400`, publica o evento SNS contendo `mti` e responde HTTP `201` com `authorization_id_response` e `response_code` `00`.
+2. **Dado** payload válido com `mti=0400` sem autorização original `0100` correspondente, **Quando** a requisição é processada, **Então** o sistema responde HTTP `201` com `response_code` `05`, sem chamar `card-api`/`balances-api`, sem persistir e sem publicar evento.
+3. **Dado** `card-api` retornando `404` ou `balances-api` retornando saldo bloqueado insuficiente (`ERR0003`), **Quando** a reversão é processada, **Então** a resposta é HTTP `201` com `response_code` `05` ou `51`, respectivamente, sem persistir e sem publicar evento.
+4. **Dado** uma falha técnica, timeout ou falha do SNS durante a reversão, **Quando** o fluxo é interrompido, **Então** a resposta é `504`/`503`/`502`/`500` conforme o mapeamento padrão, sem persistir nem publicar evento.
+
+### US8 — Merchant return (MTI 0100 com processing_code 200000) (Prioridade: P1)
+
+Como bandeira, quero que o merchant return `0100`/`200000` siga o fluxo completo de autorização, para aplicar o bloqueio e registrar o evento como qualquer autorização `0100`.
+
+**Por que esta prioridade**: o merchant return compartilha a regra de autorização e não pode ser confundido com reversão.
+
+**Teste independente**: payload válido com `mti=0100` e `processing_code=200000`, verificando chamadas PIN → antifraude → `card-api` → `balances-api` (bloqueio), persistência e evento.
+
+**Cenários de aceitação**:
+
+1. **Dado** payload válido com `mti=0100` e `processing_code=200000` não duplicado, **Quando** o PIN e o antifraude aprovam e o `balances-api` bloqueia o valor, **Então** o sistema persiste a autorização com `mti` `0100` e `processing_code` `200000`, publica o evento SNS com `mti` e responde HTTP `201` com `response_code` `00` e `authorization_id_response`.
+2. **Dado** um merchant return `0100`/`200000`, **Quando** o fluxo é executado, **Então** as integrações são chamadas na mesma ordem do fluxo de autorização (PIN → antifraude → `card-api` → `balances-api` com `available` DEBIT e `blocked` CREDIT).
+
 ---
 
 ### Casos Limite
 
 - `transaction_amount` igual a zero, negativo ou não inteiro (float/string): validação retorna HTTP `400`.
+- `mti` ausente, vazio ou fora de `[0-9]{4}`: HTTP `400` com `validation failed: mti`.
+- Reversão `0400` sem autorização original `0100` com o mesmo `rrn`/`stan`/`terminal_id`/`merchant_id`: `201`/`05` sem chamadas subsequentes nem efeitos.
 - Campo obrigatório ausente, vazio ou com tamanho/formato fora da regra: HTTP `400` com `validation failed: <field>`.
 - `balances-api` retorna HTTP `400` com `ERR0003` e `error` contendo `insuficient balance`: `201`/`51`; qualquer outro HTTP `400` ou `4xx` inesperado: `502`.
 - `card-api` retorna HTTP `404`: `201`/`05`; outros `4xx`: `502`.
@@ -194,22 +228,26 @@ Como bandeira, quero que a autorização seja concluída em até 2 segundos e, s
 
 ### Requisitos Funcionais
 
-- **FR-001**: O sistema DEVE expor `POST /v1/authorizations` atrás do middleware de autenticação existente (rota não isenta), aceitando `Content-Type: application/json` com JSON em `snake_case` contendo os 19 campos obrigatórios.
-- **FR-002**: O sistema DEVE validar presença, tipo e formato/tamanho de todos os campos de entrada conforme a tabela de validação; JSON inválido ou campo inválido DEVE retornar HTTP `400` com o corpo padronizado, sem chamar serviços externos, sem gravar autorização e sem publicar evento.
-- **FR-003**: O sistema DEVE verificar a existência de autorização aprovada com a mesma combinação `rrn` + `stan` + `terminal_id` + `merchant_id` antes de chamar os serviços externos; se existir, DEVE responder HTTP `201` com `response_code` `94`, sem `authorization_id_response` e sem efeitos colaterais.
-- **FR-004**: O sistema DEVE executar o fluxo sequencialmente, parando na primeira falha ou recusa: validação → verificação de duplicidade → autenticação do PIN → antifraude → `card-api` → `balances-api` → persistência → publicação do evento → resposta.
+- **FR-001**: O sistema DEVE expor `POST /v1/authorizations` atrás do middleware de autenticação existente (rota não isenta), aceitando `Content-Type: application/json` com JSON em `snake_case` contendo os 20 campos obrigatórios, incluindo `mti`.
+- **FR-002**: O sistema DEVE validar presença, tipo e formato/tamanho de todos os campos de entrada conforme a tabela de validação (incluindo `mti` com exatamente 4 dígitos); JSON inválido ou campo inválido DEVE retornar HTTP `400` com o corpo padronizado, sem chamar serviços externos, sem gravar autorização e sem publicar evento.
+- **FR-003**: O sistema DEVE verificar a existência de autorização aprovada com a mesma combinação `rrn` + `stan` + `terminal_id` + `merchant_id` + `mti` antes de chamar os serviços externos; se existir, DEVE responder HTTP `201` com `response_code` `94`, sem `authorization_id_response` e sem efeitos colaterais.
+- **FR-004**: O sistema DEVE executar o fluxo sequencialmente, parando na primeira falha ou recusa: validação → verificação de duplicidade → para `mti=0400`: localização da autorização original `0100` → `card-api` → `balances-api` (estorno); para os demais MTIs (incluindo `0100` com `processing_code=200000`): autenticação do PIN → antifraude → `card-api` → `balances-api` (bloqueio) → persistência → publicação do evento → resposta.
 - **FR-005**: O sistema DEVE chamar o serviço de autenticação conforme o contrato DC2; PIN recusado (`approved: false`) DEVE resultar em HTTP `201` com `response_code` `55`, sem `authorization_id_response` e sem efeitos colaterais.
 - **FR-006**: O sistema DEVE chamar o serviço de antifraude conforme o contrato DC3; risco recusado (`approved: false`) DEVE resultar em HTTP `201` com `response_code` `05`, sem `authorization_id_response` e sem efeitos colaterais.
 - **FR-007**: O sistema DEVE chamar o `card-api` conforme o contrato DC4 para obter o `account_id` a partir do PAN; HTTP `404` (cartão não encontrado) DEVE resultar em HTTP `201` com `response_code` `05`, sem `authorization_id_response` e sem efeitos colaterais.
-- **FR-008**: O sistema DEVE chamar o `balances-api` no endpoint `/v1/balances/accounts/entries` conforme o contrato DC7/DC8, com `account_id` UUID string obtido no `card-api`, `org_id` igual ao `x-tenant`, `processing_code` da transação, `correlation_id` UUID e os dois impactos de transferência `available` → `blocked` com o valor em reais; saldo insuficiente DEVE resultar em HTTP `201` com `response_code` `51`, sem `authorization_id_response` e sem efeitos colaterais.
-- **FR-009**: Na aprovação de todas as etapas, o sistema DEVE gerar `authorization_id_response` com exatamente 6 caracteres `[A-Z0-9]` via `crypto/rand`, definir `response_code` `00`, criar `created_at` em UTC e persistir a autorização aprovada na tabela `authorizations` com os 19 campos de entrada, `authorization_id_response`, `response_code` e `created_at`.
-- **FR-010**: O sistema DEVE publicar um evento no tópico SNS configurado em `SNS_TOPIC_ARN` com o envelope `{event_id, event_type: "authorization.approved", event_data, event_date}` e `event_data` contendo os 19 campos, `authorization_id_response`, `response_code`, `created_at`, `x_cid` e `x_tenant`; a publicação DEVE ocorrer dentro da transação e o commit DEVE ocorrer somente após sucesso do SNS; falha do SNS DEVE reverter a transação e resultar em HTTP `503`.
-- **FR-011**: O sistema DEVE responder HTTP `201` em aprovações e recusas de negócio: na aprovação com `authorization_id_response` e `response_code`; nas recusas apenas com `response_code` (sem o campo `authorization_id_response`).
-- **FR-012**: O sistema DEVE mapear as recusas de negócio para: PIN inválido `55`; recusa antifraude `05`; cartão não encontrado `05`; saldo insuficiente `51`; duplicidade `94`; todas com HTTP `201`.
+- **FR-008**: O sistema DEVE chamar o `balances-api` no endpoint `/v1/balances/accounts/entries` conforme o contrato DC7/DC8, com `account_id` UUID string obtido no `card-api`, `org_id` igual ao `x-tenant`, `processing_code` da transação, `correlation_id` UUID e valor em reais. Para autorizações, os impactos são `available` DEBIT com `consider_available_balance` e `blocked` CREDIT; para reversão `0400`, `available` CREDIT e `blocked` DEBIT com `consider_blocked_balance`. Saldo insuficiente DEVE resultar em HTTP `201` com `response_code` `51`, sem `authorization_id_response` e sem efeitos colaterais.
+- **FR-009**: Na aprovação de todas as etapas (incluindo reversão aceita), o sistema DEVE gerar `authorization_id_response` com exatamente 6 caracteres `[A-Z0-9]` via `crypto/rand`, definir `response_code` `00`, criar `created_at` em UTC e persistir a autorização/reversão na tabela `authorizations` com os 20 campos de entrada (incluindo `mti`), `authorization_id_response`, `response_code` e `created_at`.
+- **FR-010**: O sistema DEVE publicar um evento no tópico SNS configurado em `SNS_TOPIC_ARN` com o envelope `{event_id, event_type: "authorization.approved", event_data, event_date}` e `event_data` contendo os 20 campos (incluindo `mti`), `authorization_id_response`, `response_code`, `created_at`, `x_cid` e `x_tenant`; a publicação DEVE ocorrer dentro da transação e o commit DEVE ocorrer somente após sucesso do SNS; falha do SNS DEVE reverter a transação e resultar em HTTP `503`.
+- **FR-011**: O sistema DEVE responder HTTP `201` em aprovações/reversões aceitas e recusas de negócio: na aprovação/reversão aceita com `authorization_id_response` e `response_code` `00`; nas recusas apenas com `response_code` (sem o campo `authorization_id_response`).
+- **FR-012**: O sistema DEVE mapear as recusas de negócio para: PIN inválido `55`; recusa antifraude `05`; cartão não encontrado `05`; autorização original não encontrada em reversão `05`; saldo insuficiente (incluindo bloqueado insuficiente na reversão) `51`; duplicidade `94`; todas com HTTP `201`.
 - **FR-013**: O sistema DEVE mapear falhas técnicas: timeout/deadline `504` com `dependency timeout`; conexão indisponível ou HTTP `5xx` `503` com `dependency unavailable`; HTTP `4xx` inesperado ou resposta `2xx` inválida/inesperada `502` com `invalid dependency response`; falha interna não mapeada `500` com `internal server error`; nenhuma dessas situações grava autorização nem publica evento.
 - **FR-014**: O sistema DEVE impor deadline total fixo de 2 segundos para a requisição (validação + chamadas externas + persistência + publicação + resposta); ao expirar, DEVE cancelar o processamento em andamento via `context`, reverter transação aberta se existir, não gravar autorização nem publicar evento e responder HTTP `504` com `dependency timeout`.
-- **FR-015**: O sistema DEVE propagar `x-cid` e `x-tenant` para todas as chamadas HTTP externas (headers) e para o evento (`x_cid`, `x_tenant` em `event_data`).
-- **FR-016**: O sistema DEVE garantir unicidade por `UNIQUE KEY` em `(rrn, stan, terminal_id, merchant_id)`; conflito de chave (MySQL erro `1062`) DEVE ser tratado como duplicidade (`201`/`94`); recusas não persistidas não bloqueiam nova tentativa.
+- **FR-015**: O sistema DEVE propagar `x-cid` e `x-tenant` para todas as chamadas HTTP externas (headers) e para o evento (`x_cid`, `x_tenant` em `event_data`); o `mti` DEVE ser propagado aos payloads de PIN e antifraude, persistido em `authorizations.mti` e incluído em `event_data.mti`.
+- **FR-016**: O sistema DEVE garantir unicidade por `UNIQUE KEY` em `(rrn, stan, terminal_id, merchant_id, mti)`; conflito de chave (MySQL erro `1062`) DEVE ser tratado como duplicidade (`201`/`94`); recusas não persistidas não bloqueiam nova tentativa; a inclusão de `mti` permite que uma reversão `0400` compartilhe `rrn`/`stan`/`terminal_id`/`merchant_id` com a autorização original `0100`.
+- **FR-020**: O sistema DEVE validar `mti` como string obrigatória de exatamente 4 dígitos (`[0-9]{4}`).
+- **FR-021**: Quando `mti=0400`, o sistema DEVE tratar a requisição como reversão do bloqueio: após validação e verificação de duplicidade, localizar a autorização original `0100` pelo mesmo `rrn`/`stan`/`terminal_id`/`merchant_id` (ausente → `201`/`05`, sem efeitos); consultar `card-api`; chamar `balances-api` com `available` CREDIT e `blocked` DEBIT (`consider_blocked_balance`); não chamar PIN nem antifraude; persistir e publicar evento com `mti=0400`, respondendo `201`/`00` com `authorization_id_response`.
+- **FR-022**: Quando `mti=0100` e `processing_code=200000` (merchant return), o sistema DEVE executar o mesmo fluxo completo de autorização (PIN → antifraude → `card-api` → `balances-api` com bloqueio → persistência → evento → resposta), sem tratamento especial de reversão.
+- **FR-023**: Para MTIs diferentes de `0400`, o sistema DEVE executar o fluxo padrão de autorização descrito neste documento.
 - **FR-017**: O sistema DEVE retornar erros HTTP com corpo JSON `{"error": "..."}` usando as mensagens padronizadas: `invalid payload`, `validation failed: <field>`, `dependency timeout`, `dependency unavailable`, `invalid dependency response`, `internal server error`, sem expor detalhes internos ou valores sensíveis.
 - **FR-018**: O endpoint `/health/ready` DEVE verificar MySQL e SNS por meio de `ports.HealthChecker`, respondendo `503` se qualquer dependência falhar e `200` quando todas responderem; `/health/live` permanece inalterado.
 - **FR-019**: A configuração DEVE ler de variáveis de ambiente as URLs base e os timeouts por chamada das integrações, com timeout default de `500ms`; o deadline total de 2 segundos DEVE ser constante fixa no código.
@@ -220,10 +258,11 @@ Como bandeira, quero que a autorização seja concluída em até 2 segundos e, s
 
 Headers de entrada: `Content-Type: application/json`, `x-tenant` (obrigatório pelo middleware de auth), `x-cid` (correlação, propagado quando recebido).
 
-Corpo JSON em `snake_case`, com os 19 campos obrigatórios:
+Corpo JSON em `snake_case`, com os 20 campos obrigatórios:
 
 | Campo | Tipo | Obrigatório | Regra de validação |
 |---|---|---|---|
+| `mti` | string | sim | exatamente 4 dígitos (`[0-9]{4}`); `0400` = reversão, `0100` = autorização/merchant return |
 | `pan` | string | sim | 1 a 255 caracteres, não vazio |
 | `processing_code` | string | sim | exatamente 6 dígitos (`[0-9]{6}`) |
 | `transaction_amount` | inteiro | sim | inteiro > 0, em centavos; não aceitar float ou string |
@@ -248,6 +287,7 @@ Exemplo de requisição:
 
 ```json
 {
+  "mti": "0100",
   "pan": "4111111111111111",
   "processing_code": "003000",
   "transaction_amount": 1234,
@@ -274,8 +314,8 @@ Exemplo de requisição:
 
 | Situação | Status HTTP | Corpo |
 |---|---|---|
-| Aprovada | `201` | `{"authorization_id_response":"ABC123","response_code":"00"}` |
-| Recusa de negócio (`55`, `05`, `51`, `94`) | `201` | `{"response_code":"55"}` (sem `authorization_id_response`) |
+| Aprovada ou reversão aceita | `201` | `{"authorization_id_response":"ABC123","response_code":"00"}` |
+| Recusa de negócio (`55`, `05`, `51`, `94`) | `201` | `{"response_code":"55"}` (sem `authorization_id_response`; `05` também para original não encontrada em reversão) |
 | JSON inválido | `400` | `{"error":"invalid payload"}` |
 | Campo ausente/inválido | `400` | `{"error":"validation failed: <field>"}` |
 | Resposta inválida de serviço externo | `502` | `{"error":"invalid dependency response"}` |
@@ -293,6 +333,7 @@ O campo `authorization_id_response` DEVE ser omitido nas recusas de negócio. Re
 
 ```json
 {
+  "mti": "0100",
   "pan": "4111111111111111",
   "pin_data": "ABCDEF0123456789",
   "card_sequence_number": "001",
@@ -312,6 +353,7 @@ O campo `authorization_id_response` DEVE ser omitido nas recusas de negócio. Re
 
 ```json
 {
+  "mti": "0100",
   "pan": "4111111111111111",
   "processing_code": "003000",
   "transaction_amount": 1234,
@@ -378,7 +420,8 @@ Referência: contrato real em `/home/clodoaldo/Projects/balances-api/api/openapi
 - `account_id`: string UUID canônico obtido no `card-api` (ex.: `00000000-0000-4000-8000-000000000001`).
 - `org_id`: valor do header `x-tenant`.
 - `amount`: valor em reais como string decimal com 2 casas (`transaction_amount` em centavos dividido por 100; ex.: `1234` → `"12.34"`).
-- Resposta de sucesso: HTTP `200` (bloqueio confirmado; corpo não é usado para decidir aprovação).
+- Reversão (`mti=0400`): mesmos campos, com `impacts` trocados para `available` CREDIT (sem regras) e `blocked` DEBIT com regra `consider_blocked_balance`.
+- Resposta de sucesso: HTTP `200` (bloqueio/estorno confirmado; corpo não é usado para decidir aprovação).
 - Saldo insuficiente: HTTP `400` com `code=ERR0003` e `error` contendo `insuficient balance` → `201`/`51`.
 - Outras falhas: HTTP `400` com outro erro ou outro `4xx` → `502`; HTTP `5xx` ou conexão indisponível → `503`; timeout → `504`; corpo `2xx` inválido/inesperado → `502`.
 
@@ -392,6 +435,7 @@ Referência: contrato real em `/home/clodoaldo/Projects/balances-api/api/openapi
   "event_id": "550e8400-e29b-41d4-a716-446655440000",
   "event_type": "authorization.approved",
   "event_data": {
+    "mti": "0100",
     "pan": "4111111111111111",
     "processing_code": "003000",
     "transaction_amount": 1234,
@@ -422,7 +466,7 @@ Referência: contrato real em `/home/clodoaldo/Projects/balances-api/api/openapi
 ```
 
 - `created_at` e `event_date` em RFC3339 UTC; `event_id` é UUID gerado no momento da publicação.
-- O evento contém os dados da autorização gravada e é publicado somente para autorizações aprovadas.
+- O evento contém os dados da autorização/reversão gravada (incluindo `mti`) e é publicado somente para autorizações aprovadas e reversões aceitas; o `event_type` permanece `authorization.approved` também para reversão `0400`.
 - O publisher NÃO DEVE logar o payload do evento (o `sns.Publisher.Emit` do `core-sdk` loga o evento completo; ver plano).
 
 #### Persistência — tabela `authorizations` (DC14, DC15)
@@ -432,6 +476,7 @@ DDL em `scripts/sql/init.sql` (o projeto não usa ferramenta de migração):
 ```sql
 CREATE TABLE IF NOT EXISTS authorizations (
   id BIGINT NOT NULL AUTO_INCREMENT,
+  mti CHAR(4) NOT NULL,
   pan VARCHAR(255) NOT NULL,
   processing_code CHAR(6) NOT NULL,
   transaction_amount BIGINT NOT NULL,
@@ -455,19 +500,19 @@ CREATE TABLE IF NOT EXISTS authorizations (
   response_code CHAR(2) NOT NULL,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (id),
-  UNIQUE KEY uq_authorizations_duplicate (rrn, stan, terminal_id, merchant_id)
+  UNIQUE KEY uq_authorizations_duplicate (rrn, stan, terminal_id, merchant_id, mti)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 ```
 
-- Apenas autorizações aprovadas são gravadas.
+- Apenas autorizações aprovadas e reversões aceitas são gravadas.
 - `created_at` é gravado em UTC (`DATETIME(3)`); a conexão MySQL DEVE usar `loc=UTC`.
-- A chave de duplicidade é `(rrn, stan, terminal_id, merchant_id)`.
+- A chave de duplicidade é `(rrn, stan, terminal_id, merchant_id, mti)`.
 
 #### Portas e entidades de domínio
 
-- Entidade de domínio `Authorization` com os 19 campos de entrada, `authorization_id_response`, `response_code`, `created_at` e valor monetário tratado com `shopspring/decimal` (sem `float64`).
+- Entidade de domínio `Authorization` com os 20 campos de entrada (incluindo `mti`), `authorization_id_response`, `response_code`, `created_at` e valor monetário tratado com `shopspring/decimal` (sem `float64`); `DuplicateKey` inclui `mti`; helpers `IsReversal` e `OriginalKey` (MTI `0100`) apoiam o fluxo de reversão.
 - Portas de entrada: `AuthorizeUseCase` (`Authorize(ctx, input) (result, error)`).
-- Portas de saída: `PinAuthenticator`, `FraudEvaluator`, `CardAccountLookup`, `BalanceBlocker`, `AuthorizationRepository` (verificação de duplicidade, transação com insert e commit/rollback), `EventPublisher` e `HealthChecker` (existente).
+- Portas de saída: `PinAuthenticator`, `FraudEvaluator`, `CardAccountLookup`, `BalanceBlocker` (com indicação de reversão no request), `AuthorizationRepository` (verificação de duplicidade por chave incluindo `mti`, transação com insert e commit/rollback), `EventPublisher` e `HealthChecker` (existente).
 
 #### Erros
 
@@ -480,13 +525,13 @@ CREATE TABLE IF NOT EXISTS authorizations (
 | Serviço externo indisponível ou falha no SNS | `503` | `{"error":"dependency unavailable"}` |
 | Timeout de serviço externo ou deadline total excedido | `504` | `{"error":"dependency timeout"}` |
 
-Recusas de negócio não usam corpo de erro: retornam HTTP `201` com `response_code` (`55`, `05`, `51` ou `94`), sem `authorization_id_response`.
+Recusas de negócio não usam corpo de erro: retornam HTTP `201` com `response_code` (`55`, `05`, `51` ou `94`), sem `authorization_id_response`; em reversão `0400`, a ausência da autorização original `0100` resulta em `05`.
 
 ### Requisitos Não Funcionais
 
 - **NFR-001**: A rota de autorização DEVE permanecer atrás do middleware `auth.InterceptorWithConfig` existente, com `x-tenant` obrigatório (health isento); requisições sem `x-tenant` recebem `401` do middleware. `x-cid` e `x-tenant` DEVEM ser propagados às integrações e ao evento.
-- **NFR-002**: Dados sensíveis: os campos `pin_data`, `track_2_data` e `icc_emv_system_related_data` NUNCA DEVEM ser logados; o `pan` DEVE ser mascarado nos logs (6 primeiros + 4 últimos) quando registrado em log de negócio. O logger da rota DEVE ser configurado com `logger.InterceptorWithConfig` e `LogRequestBody=false` (o interceptor padrão do `core-sdk` loga o body cru e `redactSensitive` é no-op). O publisher SNS NÃO DEVE logar o payload do evento. Logs de negócio devem conter apenas metadados seguros (`x-cid`, `x-tenant`, `rrn`, `stan`, `response_code`). Segredos e credenciais nunca são versionados.
-- **NFR-003**: Observabilidade: o fluxo DEVE registrar spans para o caso de uso e para cada etapa (autenticação, antifraude, `card-api`, `balances-api`, persistência, evento), com atributos de negócio `rrn`, `stan`, `terminal_id`, `merchant_id` e `response_code`; spans não podem conter PAN, PIN Block, Track 2 ou EMV/ICC. Propagação de `x-cid` e `x-tenant` nos headers das chamadas HTTP e no evento; usar o transporte instrumentado do `core-sdk` (`pkg/otel/httpclient`) para contexto de trace.
+- **NFR-002**: Dados sensíveis: os campos `pin_data`, `track_2_data` e `icc_emv_system_related_data` NUNCA DEVEM ser logados; o `pan` DEVE ser mascarado nos logs (6 primeiros + 4 últimos) quando registrado em log de negócio. O logger da rota DEVE ser configurado com `logger.InterceptorWithConfig` e `LogRequestBody=false` (o interceptor padrão do `core-sdk` loga o body cru e `redactSensitive` é no-op). O publisher SNS NÃO DEVE logar o payload do evento. Logs de negócio devem conter apenas metadados seguros (`x-cid`, `x-tenant`, `mti`, `rrn`, `stan`, `response_code`). Segredos e credenciais nunca são versionados.
+- **NFR-003**: Observabilidade: o fluxo DEVE registrar spans para o caso de uso e para cada etapa (autenticação, antifraude, `card-api`, `balances-api`, persistência, evento), com atributos de negócio `mti`, `rrn`, `stan`, `terminal_id`, `merchant_id` e `response_code`; spans não podem conter PAN, PIN Block, Track 2 ou EMV/ICC. Propagação de `x-cid` e `x-tenant` nos headers das chamadas HTTP e no evento; usar o transporte instrumentado do `core-sdk` (`pkg/otel/httpclient`) para contexto de trace.
 - **NFR-004**: Performance e limites: deadline total fixo de **2 segundos** por requisição, contado do recebimento até a resposta (validação + chamadas externas + persistência + publicação + resposta). Cada chamada externa tem timeout configurável, com default `500ms`, subordinado ao deadline total. Ao expirar, o processamento é cancelado via `context`, a transação é revertida, não grava autorização nem publica evento e a resposta é `504`. Não há paginação neste endpoint.
 - **NFR-005**: Configuração/ambiente: reutilizar `MYSQL_*`, `SNS_TOPIC_ARN` e `AWS_*` existentes; adicionar `AUTH_SERVICE_URL`, `ANTIFRAUD_URL`, `CARD_API_URL`, `BALANCES_API_URL` (default `""`), `AUTH_SERVICE_TIMEOUT`, `ANTIFRAUD_TIMEOUT`, `CARD_API_TIMEOUT`, `BALANCES_API_TIMEOUT` (formato de duração Go, ex.: `500ms`, default `500ms`). O deadline total de 2s é constante no código. `config.New()` continua singleton `sync.Once`, com opções `With...`.
 - **NFR-006**: Valores monetários no domínio DEVEM usar `shopspring/decimal` (nunca `float64` no caminho JSON→domínio). A persistência transacional usa o driver `github.com/go-sql-driver/mysql` e deve concluir a escrita antes do efeito externo conforme decisão DC19 (commit após o SNS, com rollback em falha).
@@ -503,6 +548,9 @@ Recusas de negócio não usam corpo de erro: retornam HTTP `201` com `response_c
 - **SC-007**: Logs, spans, respostas de erro e payloads de log nunca expõem `pin_data`, `track_2_data`, `icc_emv_system_related_data` ou PAN completo; PAN em log de negócio aparece como 6 primeiros + 4 últimos; `x-cid` e `x-tenant` são propagados.
 - **SC-008**: `gofmt -l .` sem saída, `go test ./...`, `go build ./...`, `go vet ./...` e `make arch-check` passam sem serviços externos/Docker.
 - **SC-009**: `api/openapi.yaml`, documentação e arquivos de infraestrutura local listados em NFR-007 refletem o código e o schema implementados.
+- **SC-010**: `mti` ausente ou fora de `[0-9]{4}` retorna HTTP `400` com `validation failed: mti`; `mti` é persistido em `authorizations`, incluído em `event_data` e enviado nos payloads de PIN e antifraude.
+- **SC-011**: Reversão `0400` com autorização original `0100` existente não chama PIN nem antifraude, estorna `available` CREDIT / `blocked` DEBIT no `balances-api`, persiste e publica evento com `mti=0400` e responde `201`/`00` com `authorization_id_response`; sem original responde `201`/`05` sem efeitos; uma chave `(rrn, stan, terminal_id, merchant_id)` pode coexistir entre original `0100` e reversão `0400`.
+- **SC-012**: Merchant return `mti=0100` com `processing_code=200000` executa o fluxo completo de autorização (PIN → antifraude → `card-api` → `balances-api` bloqueio), persiste e publica evento com `mti=0100` e `processing_code=200000`.
 
 ## Diagramas
 
@@ -527,50 +575,64 @@ sequenceDiagram
         H-->>B: 400 {"error":"..."}
     else payload válido
         H->>U: Authorize(ctx, input, headers)
-        U->>DB: Existe duplicidade? (rrn+stan+terminal_id+merchant_id)
+        U->>DB: Existe duplicidade? (rrn+stan+terminal_id+merchant_id+mti)
         alt duplicada
             U-->>H: Recusa 94
             H-->>B: 201 {"response_code":"94"}
         else não duplicada
-            U->>AU: POST /v1/pin-authentication
-            alt PIN recusado
-                AU-->>U: approved=false
-                U-->>H: Recusa 55
-                H-->>B: 201 {"response_code":"55"}
-            else PIN aprovado
-                U->>AF: POST /v1/fraud-evaluations
-                alt antifraude recusa
-                    AF-->>U: approved=false
+            alt mti = 0400 (reversão)
+                U->>DB: Existe original 0100 com mesmo rrn+stan+terminal_id+merchant_id?
+                alt original ausente
                     U-->>H: Recusa 05
                     H-->>B: 201 {"response_code":"05"}
-                else antifraude aprova
+                else original encontrada
                     U->>C: POST /v1/cards/lookup {pan}
-                    alt cartão não encontrado
-                        C-->>U: 404
+                    U->>BAL: POST /v1/balances/accounts/entries (available CREDIT / blocked DEBIT)
+                    Note over U,AF: PIN e antifraude não são chamados na reversão
+                end
+            else mti diferente de 0400 (inclui 0100/200000)
+                U->>AU: POST /v1/pin-authentication
+                alt PIN recusado
+                    AU-->>U: approved=false
+                    U-->>H: Recusa 55
+                    H-->>B: 201 {"response_code":"55"}
+                else PIN aprovado
+                    U->>AF: POST /v1/fraud-evaluations
+                    alt antifraude recusa
+                        AF-->>U: approved=false
                         U-->>H: Recusa 05
                         H-->>B: 201 {"response_code":"05"}
-                    else account_id obtido
-                        U->>BAL: POST /v1/balances/accounts/entries
-                        alt saldo insuficiente
-                            BAL-->>U: 400 ERR0003 insuficient balance
-                            U-->>H: Recusa 51
-                            H-->>B: 201 {"response_code":"51"}
-                        else bloqueio confirmado
-                            BAL-->>U: 200
-                            U->>U: Gerar authorization_id_response e response_code 00
-                            U->>DB: BEGIN; INSERT authorizations
-                            U->>S: Publish event authorization.approved (x_cid, x_tenant)
-                            alt SNS falha ou deadline expira
-                                U->>DB: ROLLBACK
-                                U-->>H: Erro 503/504
-                                H-->>B: 503/504 {"error":"..."}
-                            else SNS confirma
-                                U->>DB: COMMIT
-                                U-->>H: Aprovada com ID e 00
-                                H-->>B: 201 {"authorization_id_response":"...","response_code":"00"}
+                    else antifraude aprova
+                        U->>C: POST /v1/cards/lookup {pan}
+                        alt cartão não encontrado
+                            C-->>U: 404
+                            U-->>H: Recusa 05
+                            H-->>B: 201 {"response_code":"05"}
+                        else account_id obtido
+                            U->>BAL: POST /v1/balances/accounts/entries (available DEBIT / blocked CREDIT)
+                            alt saldo insuficiente
+                                BAL-->>U: 400 ERR0003 insuficient balance
+                                U-->>H: Recusa 51
+                                H-->>B: 201 {"response_code":"51"}
+                            else bloqueio confirmado
+                                BAL-->>U: 200
                             end
                         end
                     end
+                end
+            end
+            alt fluxo aprovado (autorização ou reversão)
+                U->>U: Gerar authorization_id_response e response_code 00
+                U->>DB: BEGIN; INSERT authorizations (com mti)
+                U->>S: Publish event authorization.approved (mti, x_cid, x_tenant)
+                alt SNS falha ou deadline expira
+                    U->>DB: ROLLBACK
+                    U-->>H: Erro 503/504
+                    H-->>B: 503/504 {"error":"..."}
+                else SNS confirma
+                    U->>DB: COMMIT
+                    U-->>H: Aprovada com ID e 00
+                    H-->>B: 201 {"authorization_id_response":"...","response_code":"00"}
                 end
             end
         end
@@ -585,31 +647,49 @@ flowchart TD
     V -- não --> E400[HTTP 400 error]
     V -- sim --> D{Duplicidade?}
     D -- sim --> R94[HTTP 201 response_code 94]
-    D -- não --> F{Fluxo PIN / antifraude / card-api / balances-api}
+    D -- não --> M{MTI?}
+    M -- '0400' --> R[Reversão: original 0100 + card-api + balances-api estorno; sem PIN/antifraude]
+    M -- outros (inclui '0100'/200000) --> F[Fluxo PIN / antifraude / card-api / balances-api bloqueio]
+    R -- original ausente/cartão 404 --> R201[HTTP 201 response_code 05]
+    R -- recusa de negócio --> R201
+    R -- falha técnica --> E5xx[HTTP 502/503/504/500 error]
     F -- recusa de negócio --> R201[HTTP 201 response_code 55/05/51]
     F -- falha técnica --> E5xx[HTTP 502/503/504/500 error]
+    R -- sucesso --> P[Persistir + publicar SNS + commit]
     F -- aprovado --> P[Persistir + publicar SNS + commit]
     P -- SNS falha --> E503[HTTP 503 error]
     P -- sucesso --> R00[HTTP 201 response_code 00 + authorization_id_response]
     V -- deadline 2s excedido --> E504[HTTP 504 error]
+    R -- deadline 2s excedido --> E504
     F -- deadline 2s excedido --> E504
     P -- deadline 2s excedido --> E504
 ```
 
+## Decisões Complementares da Revisão MTI (DC21–DC25)
+
+| # | Decisão |
+|---|---|
+| DC21 | `mti` é obrigatório e validado por `^[0-9]{4}$`; `0400` identifica reversão do bloqueio e qualquer outro MTI (incluindo `0100` e merchant return `0100` com `processing_code` `200000`) segue o fluxo padrão de autorização. |
+| DC22 | `mti` é persistido em `authorizations.mti`, incluído em `event_data.mti` e faz parte da chave única `(rrn, stan, terminal_id, merchant_id, mti)`, permitindo que a reversão `0400` compartilhe `rrn`/`stan`/`terminal_id`/`merchant_id` com a autorização original `0100`; o `event_type` permanece `authorization.approved`. |
+| DC23 | Reversão `0400`: após a checagem de duplicidade, o sistema localiza a autorização original `0100` pelo mesmo `rrn`/`stan`/`terminal_id`/`merchant_id` (ausente → `201`/`05`, sem efeitos); consulta o `card-api` com o PAN da requisição; estorna no `balances-api` com `available` CREDIT (sem regras) e `blocked` DEBIT com `consider_blocked_balance`; não chama PIN nem antifraude; persiste a reversão, publica o evento com `mti=0400` e responde `201`/`00` com novo `authorization_id_response`. |
+| DC24 | Merchant return (`mti=0100` com `processing_code=200000`) executa exatamente o mesmo fluxo completo de autorização: PIN → antifraude → `card-api` → `balances-api` (bloqueio `available` DEBIT/`blocked` CREDIT) → persistência → evento → resposta. |
+| DC25 | O `mti` é enviado nos payloads de PIN e antifraude; `card-api` permanece inalterado; `balances-api` recebe os impactos de estorno na reversão; OpenAPI, MockServer, documentação e DDL são atualizados na mesma alteração. |
+
 ## Decisões Adotadas na Revisão
 
-1. **Ator e escopo**: bandeira envia a requisição; escopo somente de autorização, com clearing, captura, estorno e consulta fora (D1, D2).
-2. **Sucesso**: aprovação gravada, evento publicado e HTTP `201`/`00`; sem métrica quantitativa adicional (D3).
-3. **Validação**: presença + formatos/tamanhos definidos na tabela de validação (D5, DC12).
-4. **Ordem das integrações**: PIN → antifraude → `card-api` → `balances-api` (D6, DC5).
+1. **Ator e escopo**: bandeira envia a requisição; escopo cobre autorização e reversão de bloqueio por MTI `0400`, com clearing, captura, cancelamento e consulta fora (D1, D2; revisão MTI 2026-12-29).
+2. **Sucesso**: aprovação ou reversão aceita gravada, evento publicado e HTTP `201`/`00`; sem métrica quantitativa adicional (D3).
+3. **Validação**: presença + formatos/tamanhos definidos na tabela de validação, incluindo `mti` obrigatório `[0-9]{4}` (D5, DC12).
+4. **Ordem das integrações**: para `mti` diferente de `0400` (incluindo merchant return `0100`/`200000`): PIN → antifraude → `card-api` → `balances-api` (bloqueio); para `0400`: original `0100` → `card-api` → `balances-api` (estorno), sem PIN/antifraude (D6, DC5, DC21).
 5. **Sem efeitos parciais**: falha ou recusa em qualquer etapa para o fluxo sem gravar autorização nem publicar evento (D7).
 6. **Respostas de negócio e erro**: `201` para aprovada/recusa de negócio com `response_code`, `400` para validação e `5xx` para falha técnica/interna (D8, D17, DC9, DC10).
-7. **Duplicidade**: chave `rrn` + `stan` + `terminal_id` + `merchant_id`, índice único, `201`/`94` sem `authorization_id_response` (D9, D17, DC11).
+7. **Duplicidade**: chave `rrn` + `stan` + `terminal_id` + `merchant_id` + `mti`, índice único, `201`/`94` sem `authorization_id_response` (D9, D17, DC11, DC22).
 8. **Contrato HTTP**: `POST /v1/authorizations`, JSON `snake_case`, `transaction_amount` inteiro em centavos e `authorization_id_response`/`response_code` apenas na resposta (D10, D11, D12, D13).
 9. **Serviços externos**: contratos REST/JSON mínimos definidos para autenticação, antifraude, `card-api` e `balances-api` (D14, DC2, DC3, DC4, DC7, DC8).
-10. **Persistência e evento**: tabela `authorizations` com 19 campos + `authorization_id_response` + `response_code` + `created_at`, somente aprovadas; evento SNS completo no tópico configurado (D15, D16, DC14, DC17, DC18).
+10. **Persistência e evento**: tabela `authorizations` com 20 campos (incluindo `mti`) + `authorization_id_response` + `response_code` + `created_at`, somente aprovadas/reversões aceitas; evento SNS completo no tópico configurado, com `mti` em `event_data` (D15, D16, DC14, DC17, DC18, DC22).
 11. **Dados sensíveis e observabilidade**: persistir campos recebidos, nunca logar `pin_data`/`track_2_data`/`icc_emv_system_related_data`, mascarar PAN em logs (6+4), spans por etapa com atributos seguros e propagação de `x-cid`/`x-tenant` (D18, D19, DC16, DC17).
 12. **Timeout**: deadline total fixo de 2s (validação + chamadas + persistência + publicação + resposta), timeouts por chamada configuráveis com default `500ms`; estouro → `504`, cancelamento e rollback sem persistir/publicar (D25–D28, DC13).
 13. **`authorization_id_response`**: gerado pelo `authorizer-api` como `[A-Z0-9]{6}` com `crypto/rand` (DC1).
 14. **Transação e SNS**: insert em transação MySQL, publicação no SNS e commit somente após sucesso do SNS; falha do SNS faz rollback e responde `503` (DC19, resolução explícita do conflito com o princípio V da constituição).
 15. **Configuração e infraestrutura**: URLs base + timeouts em duração Go com defaults definidos; DDL em `scripts/sql/init.sql`; readiness com MySQL e SNS; atualização da infra local, MockServer, OpenAPI e documentação (DC13–DC15, DC20).
+16. **MTI e reversão (revisão 2026-12-29)**: `mti` obrigatório (`[0-9]{4}`) e incluído na chave de duplicidade; `0400` é reversão do bloqueio (localiza original `0100`, estorna `available` CREDIT / `blocked` DEBIT, não chama PIN/antifraude, original ausente → `05`); `0100` com `processing_code=200000` (merchant return) segue o fluxo padrão de autorização; `mti` é persistido, propagado a PIN/antifraude e incluído no `event_data` do SNS, mantendo `event_type: authorization.approved` (DC21–DC25).

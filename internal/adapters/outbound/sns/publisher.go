@@ -51,6 +51,7 @@ func newPublisher(client SNSAPI, topicARN string) *Publisher {
 }
 
 type eventData struct {
+	MTI                      string `json:"mti"`
 	PAN                      string `json:"pan"`
 	ProcessingCode           string `json:"processing_code"`
 	TransactionAmount        int64  `json:"transaction_amount"`
@@ -82,6 +83,7 @@ func (p *Publisher) Publish(ctx context.Context, auth domain.Authorization, meta
 		EventID:   p.newID(),
 		EventType: eventTypeApproved,
 		EventData: eventData{
+			MTI:                      auth.MTI,
 			PAN:                      auth.PAN,
 			ProcessingCode:           auth.ProcessingCode,
 			TransactionAmount:        auth.TransactionAmount,

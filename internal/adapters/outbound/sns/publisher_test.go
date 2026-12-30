@@ -47,6 +47,7 @@ func awsString(s string) *string { return &s }
 
 func sampleAuthorization() domain.Authorization {
 	return domain.Authorization{
+		MTI:                      "0100",
 		PAN:                      "4111111111111111",
 		ProcessingCode:           "003000",
 		TransactionAmount:        1234,
@@ -105,6 +106,7 @@ func TestPublisherPublish(t *testing.T) {
 	assert.Equal(t, "authorization.approved", envelope.EventType)
 	assert.Equal(t, fixedNow.Format(time.RFC3339), envelope.EventDate)
 
+	assert.Equal(t, "0100", envelope.EventData["mti"])
 	assert.Equal(t, "4111111111111111", envelope.EventData["pan"])
 	assert.Equal(t, "003000", envelope.EventData["processing_code"])
 	assert.Equal(t, float64(1234), envelope.EventData["transaction_amount"])
@@ -129,7 +131,7 @@ func TestPublisherPublish(t *testing.T) {
 	assert.Equal(t, "2026-12-27T12:00:00Z", envelope.EventData["created_at"])
 	assert.Equal(t, "cid-123", envelope.EventData["x_cid"])
 	assert.Equal(t, "TN-12345678", envelope.EventData["x_tenant"])
-	assert.Len(t, envelope.EventData, 24)
+	assert.Len(t, envelope.EventData, 25)
 }
 
 func TestPublisherPublishError(t *testing.T) {

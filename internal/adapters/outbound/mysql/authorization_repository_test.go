@@ -175,6 +175,7 @@ func openFakeDB(t *testing.T, state *fakeState) *sql.DB {
 
 func sampleAuthorization() domain.Authorization {
 	return domain.Authorization{
+		MTI:                      "0100",
 		PAN:                      "4111111111111111",
 		ProcessingCode:           "003000",
 		TransactionAmount:        1234,
@@ -204,18 +205,19 @@ func TestExistsByDuplicateKey(t *testing.T) {
 	t.Run("not found", func(t *testing.T) {
 		state := &fakeState{exists: false}
 		repo := NewAuthorizationRepository(openFakeDB(t, state))
-		key := domain.DuplicateKey{RRN: "R", STAN: "S", TerminalID: "T", MerchantID: "M"}
+		key := domain.DuplicateKey{RRN: "R", STAN: "S", TerminalID: "T", MerchantID: "M", MTI: "0100"}
 
 		exists, err := repo.ExistsByDuplicateKey(context.Background(), key)
 
 		require.NoError(t, err)
 		assert.False(t, exists)
 		assert.Equal(t, 1, state.queryCalls)
-		require.Len(t, state.lastQueryArgs, 4)
+		require.Len(t, state.lastQueryArgs, 5)
 		assert.Equal(t, "R", state.lastQueryArgs[0].Value)
 		assert.Equal(t, "S", state.lastQueryArgs[1].Value)
 		assert.Equal(t, "T", state.lastQueryArgs[2].Value)
 		assert.Equal(t, "M", state.lastQueryArgs[3].Value)
+		assert.Equal(t, "0100", state.lastQueryArgs[4].Value)
 	})
 
 	t.Run("found", func(t *testing.T) {
@@ -256,29 +258,30 @@ func TestRunInTransactionInsertAndCommit(t *testing.T) {
 	assert.Equal(t, 0, state.rollbackCalls)
 	require.Len(t, state.committed, 1)
 	args := state.committed[0]
-	require.Len(t, args, 22)
-	assert.Equal(t, auth.PAN, args[0])
-	assert.Equal(t, auth.ProcessingCode, args[1])
-	assert.Equal(t, auth.TransactionAmount, args[2])
-	assert.Equal(t, auth.TransmissionDateTime, args[3])
-	assert.Equal(t, auth.STAN, args[4])
-	assert.Equal(t, auth.LocalTimeDate, args[5])
-	assert.Equal(t, auth.ExpirationDate, args[6])
-	assert.Equal(t, auth.MCC, args[7])
-	assert.Equal(t, auth.POSEntryMode, args[8])
-	assert.Equal(t, auth.CardSequenceNumber, args[9])
-	assert.Equal(t, auth.POSConditionCode, args[10])
-	assert.Equal(t, auth.Track2Data, args[11])
-	assert.Equal(t, auth.RRN, args[12])
-	assert.Equal(t, auth.TerminalID, args[13])
-	assert.Equal(t, auth.MerchantID, args[14])
-	assert.Equal(t, auth.CardAcceptorNameLocation, args[15])
-	assert.Equal(t, auth.CurrencyCode, args[16])
-	assert.Equal(t, auth.PinData, args[17])
-	assert.Equal(t, auth.ICCEMVSystemRelatedData, args[18])
-	assert.Equal(t, auth.AuthorizationIDResponse, args[19])
-	assert.Equal(t, auth.ResponseCode, args[20])
-	createdAt, ok := args[21].(time.Time)
+	require.Len(t, args, 23)
+	assert.Equal(t, auth.MTI, args[0])
+	assert.Equal(t, auth.PAN, args[1])
+	assert.Equal(t, auth.ProcessingCode, args[2])
+	assert.Equal(t, auth.TransactionAmount, args[3])
+	assert.Equal(t, auth.TransmissionDateTime, args[4])
+	assert.Equal(t, auth.STAN, args[5])
+	assert.Equal(t, auth.LocalTimeDate, args[6])
+	assert.Equal(t, auth.ExpirationDate, args[7])
+	assert.Equal(t, auth.MCC, args[8])
+	assert.Equal(t, auth.POSEntryMode, args[9])
+	assert.Equal(t, auth.CardSequenceNumber, args[10])
+	assert.Equal(t, auth.POSConditionCode, args[11])
+	assert.Equal(t, auth.Track2Data, args[12])
+	assert.Equal(t, auth.RRN, args[13])
+	assert.Equal(t, auth.TerminalID, args[14])
+	assert.Equal(t, auth.MerchantID, args[15])
+	assert.Equal(t, auth.CardAcceptorNameLocation, args[16])
+	assert.Equal(t, auth.CurrencyCode, args[17])
+	assert.Equal(t, auth.PinData, args[18])
+	assert.Equal(t, auth.ICCEMVSystemRelatedData, args[19])
+	assert.Equal(t, auth.AuthorizationIDResponse, args[20])
+	assert.Equal(t, auth.ResponseCode, args[21])
+	createdAt, ok := args[22].(time.Time)
 	require.True(t, ok)
 	assert.True(t, createdAt.Equal(auth.CreatedAt))
 	assert.Equal(t, time.UTC, createdAt.Location())

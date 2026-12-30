@@ -5,7 +5,7 @@
       "path": "/v1/pin-authentication",
       "body": {
         "type": "JSON",
-        "json": "{\"pan\":\"4000000000000002\"}",
+        "json": "{\"mti\":\"0100\",\"pan\":\"4000000000000002\"}",
         "matchType": "ONLY_MATCHING_FIELDS"
       }
     },
@@ -42,7 +42,7 @@
       "path": "/v1/fraud-evaluations",
       "body": {
         "type": "JSON",
-        "json": "{\"pan\":\"4000000000000003\"}",
+        "json": "{\"mti\":\"0100\",\"pan\":\"4000000000000003\"}",
         "matchType": "ONLY_MATCHING_FIELDS"
       }
     },

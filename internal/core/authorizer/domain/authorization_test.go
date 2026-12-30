@@ -13,6 +13,7 @@ import (
 
 func validInput() AuthorizationInput {
 	return AuthorizationInput{
+		MTI:                      "0100",
 		PAN:                      "4111111111111111",
 		ProcessingCode:           "003000",
 		TransactionAmount:        1234,
@@ -43,6 +44,10 @@ func TestAuthorizationInputValidate(t *testing.T) {
 		mutate func(*AuthorizationInput)
 		field  string
 	}{
+		{"mti empty", func(in *AuthorizationInput) { in.MTI = "" }, "mti"},
+		{"mti short", func(in *AuthorizationInput) { in.MTI = "010" }, "mti"},
+		{"mti long", func(in *AuthorizationInput) { in.MTI = "01000" }, "mti"},
+		{"mti non digit", func(in *AuthorizationInput) { in.MTI = "01A0" }, "mti"},
 		{"pan empty", func(in *AuthorizationInput) { in.PAN = "" }, "pan"},
 		{"pan too long", func(in *AuthorizationInput) { in.PAN = strings.Repeat("1", 256) }, "pan"},
 		{"processing_code short", func(in *AuthorizationInput) { in.ProcessingCode = "00300" }, "processing_code"},
@@ -119,7 +124,22 @@ func TestAuthorizationDuplicateKey(t *testing.T) {
 		STAN:       "000123",
 		TerminalID: "TERM0001",
 		MerchantID: "MERCHANT0000001",
+		MTI:        "0100",
 	}, auth.DuplicateKey())
+	assert.Equal(t, DuplicateKey{
+		RRN:        "123456789012",
+		STAN:       "000123",
+		TerminalID: "TERM0001",
+		MerchantID: "MERCHANT0000001",
+		MTI:        MTIAuthorization,
+	}, auth.OriginalKey())
+	assert.False(t, auth.IsReversal())
+
+	reversal := auth
+	reversal.MTI = MTIReversal
+	assert.Equal(t, MTIReversal, reversal.DuplicateKey().MTI)
+	assert.Equal(t, MTIAuthorization, reversal.OriginalKey().MTI)
+	assert.True(t, reversal.IsReversal())
 }
 
 func TestGenerateAuthorizationID(t *testing.T) {

@@ -11,15 +11,15 @@ import (
 )
 
 const (
-	existsByDuplicateKeyQuery = `SELECT 1 FROM authorizations WHERE rrn = ? AND stan = ? AND terminal_id = ? AND merchant_id = ? LIMIT 1`
+	existsByDuplicateKeyQuery = `SELECT 1 FROM authorizations WHERE rrn = ? AND stan = ? AND terminal_id = ? AND merchant_id = ? AND mti = ? LIMIT 1`
 
 	insertAuthorizationQuery = `INSERT INTO authorizations (
-		pan, processing_code, transaction_amount, transmission_date_time, stan,
+		mti, pan, processing_code, transaction_amount, transmission_date_time, stan,
 		local_time_date, expiration_date, mcc, pos_entry_mode, card_sequence_number,
 		pos_condition_code, track_2_data, rrn, terminal_id, merchant_id,
 		card_acceptor_name_location, currency_code, pin_data, icc_emv_system_related_data,
 		authorization_id_response, response_code, created_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 	mysqlDuplicateEntryError = 1062
 )
@@ -44,6 +44,7 @@ func (r *AuthorizationRepository) ExistsByDuplicateKey(ctx context.Context, key 
 		key.STAN,
 		key.TerminalID,
 		key.MerchantID,
+		key.MTI,
 	).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -88,6 +89,7 @@ func (t *transaction) Insert(ctx context.Context, auth domain.Authorization) err
 	_, err := t.tx.ExecContext(
 		ctx,
 		insertAuthorizationQuery,
+		auth.MTI,
 		auth.PAN,
 		auth.ProcessingCode,
 		auth.TransactionAmount,

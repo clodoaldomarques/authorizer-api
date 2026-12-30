@@ -8,7 +8,7 @@
 
 **Repo**: `github.com/clodoaldomarques/authorizer-api` (`https://github.com/clodoaldomarques/authorizer-api`)
 
-**Status**: Planejamento concluído — `spec.md`, `plan.md` e `tasks.md` gerados em 2026-12-27
+**Status**: Implementado — revisão MTI (`0100`/`0400`, merchant return `0100`/`200000`) aplicada em 2026-12-29
 
 **Entrada**: `docs/stories/001-autorizacao-de-transacao.md` — "Como bandeira, quero enviar uma requisição completa de autorização de transação em JSON para que o sistema valide os campos, autentique o PIN, avalie o risco antifraude, bloqueie o valor no saldo e registre e responda a autorização."
 
@@ -306,6 +306,11 @@ Como bandeira, quero que a autorização seja concluída em até 2 segundos e, s
 | DC18 | Evento SNS no envelope `core-sdk/pkg/aws/sns.Event`: `{event_id, event_type: "authorization.approved", event_data: {19 campos + authorization_id_response, response_code, created_at, x_cid, x_tenant}, event_date}`. | Confirmado pelo usuário (sdd-plan Rodada 5) |
 | DC19 | A autorização é gravada em transação MySQL, o evento é publicado no SNS e o commit só ocorre após sucesso do SNS; se o SNS falhar, a transação é revertida e a resposta é HTTP `503` (`dependency unavailable`), sem autorização persistida. | Confirmado pelo usuário (sdd-plan Rodada 2) |
 | DC20 | Default das 4 URLs no código é `""`; `.env.example`, compose e MockServer usam `http://localhost:1080`/`http://mockserver:1080`; `scripts/k8s/configmap.yaml` aponta para `http://mockserver:1080`; `created_at` e `event_date` do evento SNS em RFC3339 UTC (a resposta HTTP segue D13, apenas com `authorization_id_response` e `response_code`); banco grava `DATETIME(3)` em UTC (`loc=UTC`). | Confirmado pelo usuário (sdd-plan Rodada 6) |
+| DC21 | `mti` é obrigatório e validado por `^[0-9]{4}$`; `0400` identifica reversão do bloqueio e qualquer outro MTI (incluindo `0100` e merchant return `0100`/`200000`) segue o fluxo padrão de autorização. Substitui a contagem de 19 campos de DC12 acrescentando `mti`. | Confirmado pelo usuário (revisão MTI 2026-12-29) |
+| DC22 | `mti` é persistido em `authorizations.mti`, incluído em `event_data.mti` e faz parte da chave única `(rrn, stan, terminal_id, merchant_id, mti)` (atualiza DC11, DC14 e DC18); o `event_type` permanece `authorization.approved`. | Confirmado pelo usuário (revisão MTI 2026-12-29) |
+| DC23 | Reversão `0400`: após checar duplicidade, localiza a autorização original `0100` pelo mesmo `rrn`/`stan`/`terminal_id`/`merchant_id` (ausente → `201`/`05`, sem efeitos); consulta o `card-api` pelo PAN da requisição; estorna no `balances-api` com `available` CREDIT (sem regras) e `blocked` DEBIT com `consider_blocked_balance`; não chama PIN nem antifraude; persiste, publica evento `mti=0400` e responde `201`/`00` com novo `authorization_id_response`. | Confirmado pelo usuário (revisão MTI 2026-12-29) |
+| DC24 | Merchant return (`mti=0100` com `processing_code=200000`) executa o mesmo fluxo completo de autorização: PIN → antifraude → `card-api` → `balances-api` (bloqueio `available` DEBIT/`blocked` CREDIT) → persistência → evento → resposta. | Confirmado pelo usuário (revisão MTI 2026-12-29) |
+| DC25 | O `mti` é enviado nos payloads de PIN e antifraude (atualiza DC2 e DC3); `card-api` permanece inalterado; `balances-api` recebe os impactos de estorno na reversão; OpenAPI, MockServer, documentação e DDL são atualizados na mesma alteração. | Confirmado pelo usuário (revisão MTI 2026-12-29) |
 
 ## Perguntas e Respostas do Planejamento (sdd-plan)
 
@@ -333,6 +338,9 @@ Como bandeira, quero que a autorização seja concluída em até 2 segundos e, s
 | 5 | Mensagens de erro? | Mensagens padronizadas (DC10) |
 | 6 | Defaults das URLs? | Default vazio no código; MockServer na infra local/compose/k8s (DC20) |
 | 6 | Formato/timezone de `created_at`? | RFC3339 UTC no evento/resposta e `DATETIME(3)` UTC no banco |
+| 7 | O que é o MTI `0400`? | Reversão do bloqueio (DC23) |
+| 7 | Qual o fluxo do MTI `0100` com `processing_code` `200000`? | Mesmo fluxo da autorização (DC24) |
+| 7 | Contrato do novo campo `mti`? | Persistir, propagar e incluir na chave de duplicidade (DC21, DC22, DC25) |
 
 ## Decisões Confirmadas
 
@@ -366,6 +374,11 @@ Como bandeira, quero que a autorização seja concluída em até 2 segundos e, s
 | D26 | Se o limite total de 2 segundos for excedido, o `authorizer-api` responde HTTP `504` à bandeira, sem `response_code` de negócio. | Confirmado pelo usuário (Rodada 6) |
 | D27 | Ao estourar o limite de 2 segundos, o processamento é interrompido/cancelado sem gravar autorização nem publicar evento; a bandeira responde ao cliente por conta própria. | Confirmado pelo usuário (Rodada 6) |
 | D28 | Cada chamada externa tem timeout configurável e o conjunto fica limitado pelo deadline total de 2 segundos da requisição. | Confirmado pelo usuário (Rodada 6) |
+| D29 | Campo `mti` obrigatório no payload (`[0-9]{4}`), persistido, propagado e incluído na chave de duplicidade. | Confirmado pelo usuário (revisão MTI 2026-12-29) |
+| D30 | MTI `0400` = reversão do bloqueio, sem PIN nem antifraude, com localização da original `0100` e estorno no `balances-api`. | Confirmado pelo usuário (revisão MTI 2026-12-29) |
+| D31 | MTI `0100` com `processing_code` `200000` (merchant return) segue o mesmo fluxo completo da autorização. | Confirmado pelo usuário (revisão MTI 2026-12-29) |
+| D32 | Reversão sem autorização original `0100` correspondente responde `201`/`05`, sem efeitos colaterais. | Decisão de implementação (revisão MTI 2026-12-29) |
+| D33 | Evento de reversão mantém `event_type` `authorization.approved`, com `mti=0400` em `event_data`. | Decisão de implementação (revisão MTI 2026-12-29) |
 
 ## Perguntas e Respostas do Refinamento
 
@@ -411,7 +424,7 @@ Como bandeira, quero que a autorização seja concluída em até 2 segundos e, s
 
 ## Pendências em Aberto
 
-Todas as pendências do refinamento foram resolvidas nas rodadas do `sdd-plan` e registradas em **Decisões Complementares (sdd-plan)** (DC1–DC20). Não há pendência bloqueante para a implementação.
+Todas as pendências do refinamento foram resolvidas nas rodadas do `sdd-plan` e registradas em **Decisões Complementares (sdd-plan)** (DC1–DC20), e a revisão MTI de 2026-12-29 está registrada em DC21–DC25 e D29–D33. Não há pendência bloqueante para a implementação.
 
 ## Próximo Passo
 

@@ -13,9 +13,10 @@
 
 - `cmd/main.go` é a única raiz de composição: cria config, abre MySQL, monta `mysql.AuthorizationRepository`, clients `pinauth`/`antifraud`/`cardapi`/`balancesapi`, `sns.Publisher` (publisher + health checker), caso de uso `application.NewAuthorizeUseCase`, `healthCheckers{mysql.HealthChecker, sns.Publisher}` e injeta no `server.New(health, useCase)`; encerra servidor, fecha o DB e chama `otel.Shutdown` no shutdown de 25s.
 - `internal/adapters/inbound/http/server` registra middlewares (`tracer`, `logger.InterceptorWithConfig` com `LogRequestBody=false`, `otelecho`, `auth` com `SkipPaths` de health), expõe `/health/live`, `/health/ready` e `POST /v1/authorizations`; readiness chama `ports.HealthChecker` (MySQL + SNS) com timeout de 500ms.
-- Banco: `mysql` (`authorizer`), DDL em `scripts/sql/init.sql` (`authorizations` + `uq_authorizations_duplicate`), conexão com `loc=UTC`; health via `PingContext`.
-- SNS: tópico `SNS_TOPIC_ARN`; `internal/adapters/outbound/sns.Publisher` publica `authorization.approved` com `Event` do `core-sdk` sem logar payload (não usar `sns.Publisher.Emit`, que loga o evento completo); health via `GetTopicAttributes`.
+- Banco: `mysql` (`authorizer`), DDL em `scripts/sql/init.sql` (`authorizations` + `uq_authorizations_duplicate (rrn, stan, terminal_id, merchant_id, mti)`), conexão com `loc=UTC`; health via `PingContext`.
+- SNS: tópico `SNS_TOPIC_ARN`; `internal/adapters/outbound/sns.Publisher` publica `authorization.approved` com `Event` do `core-sdk` sem logar payload (não usar `sns.Publisher.Emit`, que loga o evento completo); `event_data` inclui `mti`; health via `GetTopicAttributes`.
 - Integrações HTTP: helper `internal/adapters/outbound/http/httpx` usa `core-sdk/pkg/otel/httpclient`, propaga `x-cid`/`x-tenant`, aplica timeout por chamada (`500ms` default) e classifica timeout/indisponível/resposta inválida sem logar bodies; clients em `pinauth`, `antifraud`, `cardapi` e `balancesapi`.
+- Regras de MTI: `mti` é obrigatório (`[0-9]{4}`) e faz parte da chave de duplicidade. `0400` é reversão: não chama PIN nem antifraude; exige autorização original `0100` com o mesmo `rrn`/`stan`/`terminal_id`/`merchant_id` (ausente → `201`/`05`) e estorna no `balances-api` com `available` CREDIT e `blocked` DEBIT + `consider_blocked_balance`. `0100` com `processing_code=200000` (merchant return) segue o fluxo completo de autorização.
 - `internal/core/**` não pode importar adapters, SDK de nuvem, Echo, `config` ou transporte; `make arch-check` aplica a regra.
 
 ## Config and Make

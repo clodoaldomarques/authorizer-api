@@ -24,6 +24,7 @@ func New(baseURL string, timeout time.Duration) *Client {
 }
 
 type fraudRequest struct {
+	MTI                      string `json:"mti"`
 	PAN                      string `json:"pan"`
 	ProcessingCode           string `json:"processing_code"`
 	TransactionAmount        int64  `json:"transaction_amount"`
@@ -47,6 +48,7 @@ type fraudResponse struct {
 
 func (c *Client) EvaluateFraud(ctx context.Context, auth domain.Authorization, meta ports.RequestMetadata) (bool, error) {
 	status, raw, err := c.http.PostJSON(ctx, path, meta.CID, meta.Tenant, fraudRequest{
+		MTI:                      auth.MTI,
 		PAN:                      auth.PAN,
 		ProcessingCode:           auth.ProcessingCode,
 		TransactionAmount:        auth.TransactionAmount,

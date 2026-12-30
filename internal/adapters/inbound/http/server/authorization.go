@@ -18,6 +18,7 @@ import (
 const maxRequestBodyBytes = 1 << 20
 
 type authorizeRequest struct {
+	MTI                      string `json:"mti"`
 	PAN                      string `json:"pan"`
 	ProcessingCode           string `json:"processing_code"`
 	TransactionAmount        int64  `json:"transaction_amount"`
@@ -64,6 +65,7 @@ func (s *Server) Authorize(c echo.Context) error {
 
 	result, err := s.authorize.Authorize(ctx, ports.AuthorizeInput{
 		AuthorizationInput: domain.AuthorizationInput{
+			MTI:                      req.MTI,
 			PAN:                      req.PAN,
 			ProcessingCode:           req.ProcessingCode,
 			TransactionAmount:        req.TransactionAmount,

@@ -5,6 +5,7 @@
 
 CREATE TABLE IF NOT EXISTS authorizations (
   id BIGINT NOT NULL AUTO_INCREMENT,
+  mti CHAR(4) NOT NULL,
   pan VARCHAR(255) NOT NULL,
   processing_code CHAR(6) NOT NULL,
   transaction_amount BIGINT NOT NULL,
@@ -28,5 +29,5 @@ CREATE TABLE IF NOT EXISTS authorizations (
   response_code CHAR(2) NOT NULL,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (id),
-  UNIQUE KEY uq_authorizations_duplicate (rrn, stan, terminal_id, merchant_id)
+  UNIQUE KEY uq_authorizations_duplicate (rrn, stan, terminal_id, merchant_id, mti)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
