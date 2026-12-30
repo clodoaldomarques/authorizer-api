@@ -6,20 +6,19 @@ import (
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
 )
 
-// AuthorizeInput is the validated request data plus the propagation headers.
+// AuthorizeInput is the Pismo envelope plus the propagation headers.
 type AuthorizeInput struct {
-	domain.AuthorizationInput
+	Request domain.PismoRequest
 	XCID    string
 	XTenant string
 }
 
-// AuthorizeResult is the business outcome returned to the HTTP handler.
-// ResponseMTI is the derived response MTI for business outcomes (approval and
-// refusals); AuthorizationIDResponse is empty for business refusals.
+// AuthorizeResult is the essential business outcome returned to the HTTP
+// handler (HTTP 200): approval or a persisted/duplicate refusal.
 type AuthorizeResult struct {
-	ResponseMTI             string
-	AuthorizationIDResponse string
-	ResponseCode            string
+	IsApproved         bool
+	ResponseCode       string
+	MerchantDenialCode string
 }
 
 // AuthorizeUseCase is the driving port for POST /v1/authorizations.

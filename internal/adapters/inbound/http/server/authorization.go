@@ -12,38 +12,21 @@ import (
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/ports"
 	"github.com/clodoaldomarques/core-sdk/pkg/auth"
+	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 )
 
-const maxRequestBodyBytes = 1 << 20
+const (
+	maxRequestBodyBytes = 1 << 20
+	headerCID           = "x-cid"
+)
 
-type authorizeRequest struct {
-	MTI                      string `json:"mti"`
-	PAN                      string `json:"pan"`
-	ProcessingCode           string `json:"processing_code"`
-	TransactionAmount        int64  `json:"transaction_amount"`
-	TransmissionDateTime     string `json:"transmission_date_time"`
-	STAN                     string `json:"stan"`
-	LocalTimeDate            string `json:"local_time_date"`
-	ExpirationDate           string `json:"expiration_date"`
-	MCC                      string `json:"mcc"`
-	POSEntryMode             string `json:"pos_entry_mode"`
-	CardSequenceNumber       string `json:"card_sequence_number"`
-	POSConditionCode         string `json:"pos_condition_code"`
-	Track2Data               string `json:"track_2_data"`
-	RRN                      string `json:"rrn"`
-	TerminalID               string `json:"terminal_id"`
-	MerchantID               string `json:"merchant_id"`
-	CardAcceptorNameLocation string `json:"card_acceptor_name_location"`
-	CurrencyCode             string `json:"currency_code"`
-	PinData                  string `json:"pin_data"`
-	ICCEMVSystemRelatedData  string `json:"icc_emv_system_related_data"`
-}
+var errInvalidPayload = errors.New("invalid payload")
 
 type authorizeResponse struct {
-	MTI                     string `json:"mti"`
-	AuthorizationIDResponse string `json:"authorization_id_response,omitempty"`
-	ResponseCode            string `json:"response_code"`
+	IsApproved         bool   `json:"is_approved"`
+	ResponseCode       string `json:"response_code"`
+	MerchantDenialCode string `json:"merchant_denial_code,omitempty"`
 }
 
 type errorResponse struct {
@@ -52,72 +35,67 @@ type errorResponse struct {
 
 // Authorize handles POST /v1/authorizations.
 func (s *Server) Authorize(c echo.Context) error {
-	ctx, cancel := context.WithTimeout(c.Request().Context(), domain.TotalAuthorizationTimeout)
-	defer cancel()
+	cid := strings.TrimSpace(c.Request().Header.Get(headerCID))
+	if cid == "" {
+		cid = uuid.NewString()
+	}
+	c.Response().Header().Set(headerCID, cid)
 
 	if s.authorize == nil {
 		return c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal server error"})
 	}
 
-	req, ok := bindAuthorizeRequest(c.Request())
-	if !ok {
+	req, err := bindPismoRequest(c.Request())
+	if err != nil {
+		var validationErr *domain.ValidationError
+		if errors.As(err, &validationErr) {
+			return c.JSON(http.StatusBadRequest, errorResponse{Error: validationErr.Error()})
+		}
 		return c.JSON(http.StatusBadRequest, errorResponse{Error: "invalid payload"})
 	}
 
+	ctx, cancel := context.WithTimeout(c.Request().Context(), domain.TotalAuthorizationTimeout)
+	defer cancel()
+
 	result, err := s.authorize.Authorize(ctx, ports.AuthorizeInput{
-		AuthorizationInput: domain.AuthorizationInput{
-			MTI:                      req.MTI,
-			PAN:                      req.PAN,
-			ProcessingCode:           req.ProcessingCode,
-			TransactionAmount:        req.TransactionAmount,
-			TransmissionDateTime:     req.TransmissionDateTime,
-			STAN:                     req.STAN,
-			LocalTimeDate:            req.LocalTimeDate,
-			ExpirationDate:           req.ExpirationDate,
-			MCC:                      req.MCC,
-			POSEntryMode:             req.POSEntryMode,
-			CardSequenceNumber:       req.CardSequenceNumber,
-			POSConditionCode:         req.POSConditionCode,
-			Track2Data:               req.Track2Data,
-			RRN:                      req.RRN,
-			TerminalID:               req.TerminalID,
-			MerchantID:               req.MerchantID,
-			CardAcceptorNameLocation: req.CardAcceptorNameLocation,
-			CurrencyCode:             req.CurrencyCode,
-			PinData:                  req.PinData,
-			ICCEMVSystemRelatedData:  req.ICCEMVSystemRelatedData,
-		},
-		XCID:    strings.TrimSpace(c.Request().Header.Get("x-cid")),
+		Request: req,
+		XCID:    cid,
 		XTenant: auth.GetTenant(c, ""),
 	})
 	if err != nil {
 		return writeAuthorizeError(c, ctx, err)
 	}
 
-	return c.JSON(http.StatusCreated, authorizeResponse{
-		MTI:                     result.ResponseMTI,
-		AuthorizationIDResponse: result.AuthorizationIDResponse,
-		ResponseCode:            result.ResponseCode,
+	return c.JSON(http.StatusOK, authorizeResponse{
+		IsApproved:         result.IsApproved,
+		ResponseCode:       result.ResponseCode,
+		MerchantDenialCode: result.MerchantDenialCode,
 	})
 }
 
-func bindAuthorizeRequest(r *http.Request) (authorizeRequest, bool) {
-	var req authorizeRequest
+func bindPismoRequest(r *http.Request) (domain.PismoRequest, error) {
+	var req domain.PismoRequest
 	if r.Body == nil {
-		return req, false
+		return req, errInvalidPayload
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil || len(raw) > maxRequestBodyBytes {
-		return req, false
+		return req, errInvalidPayload
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return req, false
+		return req, errInvalidPayload
 	}
-	if err := json.Unmarshal(trimmed, &req); err != nil {
-		return req, false
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return req, errInvalidPayload
 	}
-	return req, true
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return req, errInvalidPayload
+	}
+	return req, nil
 }
 
 func writeAuthorizeError(c echo.Context, ctx context.Context, err error) error {

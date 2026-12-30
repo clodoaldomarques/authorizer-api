@@ -1,14 +1,14 @@
 package domain
 
 import (
-	"crypto/rand"
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 
-	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 )
 
@@ -18,321 +18,671 @@ const (
 	// publication and response).
 	TotalAuthorizationTimeout = 2 * time.Second
 
-	// Response codes returned to the acquirer.
+	EntityTransaction = "transaction"
+
+	// Business response codes returned to Pismo.
 	ResponseCodeApproved            = "00"
 	ResponseCodeDenied              = "05"
 	ResponseCodeInsufficientBalance = "51"
-	ResponseCodeInvalidPIN          = "55"
 	ResponseCodeDuplicate           = "94"
 
-	// authorizationIDNamespace is the fixed UUIDv5 namespace used to derive
-	// the deterministic authorization_id (derived from
-	// UUIDv5(NAMESPACE_URL, "https://github.com/clodoaldomarques/authorizer-api/authorization")).
-	authorizationIDNamespace = "fb28686a-3a0a-54e7-99e6-4ae20c3bce32"
-
-	authorizationIDLength = 6
+	// Merchant denial codes.
+	MerchantDenialCodeCannotApproveNow = "02"
+	MerchantDenialCodeDoNotTryAgain    = "03"
 )
 
 var (
-	authorizationIDNamespaceUUID = uuid.MustParse(authorizationIDNamespace)
-	reMTI                        = regexp.MustCompile(`^0[0-9]{3}$`)
-	reProcessingCode             = regexp.MustCompile(`^[0-9]{6}$`)
-	reSTAN                       = regexp.MustCompile(`^[0-9]{6}$`)
-	reMCC                        = regexp.MustCompile(`^[0-9]{4}$`)
-	rePOSEntryMode               = regexp.MustCompile(`^[0-9]{3}$`)
-	reCardSequenceNumber         = regexp.MustCompile(`^[0-9]{3}$`)
-	rePOSConditionCode           = regexp.MustCompile(`^[0-9]{2}$`)
-	reRRN                        = regexp.MustCompile(`^[A-Za-z0-9]{12}$`)
-	reCurrencyCode               = regexp.MustCompile(`^[0-9]{3}$`)
-	authorizationIDAlphabet      = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	reMTI               = regexp.MustCompile(`^[0-9]{4}$`)
+	reProcessingCode    = regexp.MustCompile(`^[0-9]{6}$`)
+	reCurrency          = regexp.MustCompile(`^[0-9]{3}$`)
+	reAuthorizationCode = regexp.MustCompile(`^[A-Za-z0-9]{6}$`)
+	reResponseCode      = regexp.MustCompile(`^[0-9]{2}$`)
 )
 
-// AuthorizationInput holds the 20 fields received from the acquirer.
-type AuthorizationInput struct {
-	MTI                      string
-	PAN                      string
-	ProcessingCode           string
-	TransactionAmount        int64
-	TransmissionDateTime     string
-	STAN                     string
-	LocalTimeDate            string
-	ExpirationDate           string
-	MCC                      string
-	POSEntryMode             string
-	CardSequenceNumber       string
-	POSConditionCode         string
-	Track2Data               string
-	RRN                      string
-	TerminalID               string
-	MerchantID               string
-	CardAcceptorNameLocation string
-	CurrencyCode             string
-	PinData                  string
-	ICCEMVSystemRelatedData  string
+// Decimal is a JSON number backed by shopspring/decimal. It marshals back as a
+// JSON number (not a quoted string) so the Pismo envelope is preserved when
+// forwarded to integrations and published to SNS.
+type Decimal struct {
+	decimal.Decimal
 }
 
-// Validate checks presence, type-independent format and size rules for all 20
-// input fields, returning a *ValidationError for the first invalid field.
-func (in AuthorizationInput) Validate() error {
-	if !reMTI.MatchString(in.MTI) {
+func (d *Decimal) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("amount must be a number")
+	}
+	if trimmed[0] == '"' {
+		return fmt.Errorf("amount must be a number")
+	}
+	value, err := decimal.NewFromString(string(trimmed))
+	if err != nil {
+		return err
+	}
+	d.Decimal = value
+	return nil
+}
+
+func (d Decimal) MarshalJSON() ([]byte, error) {
+	return []byte(d.Decimal.String()), nil
+}
+
+// FlexibleDecimal accepts either a JSON number or a numeric string (Pismo's
+// sample sends network_score as "0" even though the documented type is number).
+type FlexibleDecimal struct {
+	decimal.Decimal
+	raw json.RawMessage
+	set bool
+}
+
+func (d *FlexibleDecimal) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("number must not be null")
+	}
+	raw := string(trimmed)
+	if trimmed[0] == '"' {
+		var value string
+		if err := json.Unmarshal(trimmed, &value); err != nil {
+			return err
+		}
+		raw = value
+	}
+	value, err := decimal.NewFromString(raw)
+	if err != nil {
+		return err
+	}
+	d.Decimal = value
+	d.raw = append(json.RawMessage(nil), trimmed...)
+	d.set = true
+	return nil
+}
+
+func (d FlexibleDecimal) MarshalJSON() ([]byte, error) {
+	if d.set && len(d.raw) > 0 {
+		return d.raw, nil
+	}
+	return []byte(d.Decimal.String()), nil
+}
+
+// FlexibleString accepts either a JSON string or a JSON number, as documented
+// for cardholder_postal_code and cardholder_street_number in the Pismo sample.
+type FlexibleString struct {
+	value string
+	raw   json.RawMessage
+	set   bool
+}
+
+// NewFlexibleString builds a FlexibleString value for programmatic use.
+func NewFlexibleString(value string) FlexibleString {
+	raw, _ := json.Marshal(value)
+	return FlexibleString{value: value, raw: raw, set: true}
+}
+
+func (f *FlexibleString) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("value must be a string or number")
+	}
+	if trimmed[0] == '"' {
+		var value string
+		if err := json.Unmarshal(trimmed, &value); err != nil {
+			return err
+		}
+		f.value = value
+		f.raw = append(json.RawMessage(nil), trimmed...)
+		f.set = true
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return err
+	}
+	if _, ok := value.(json.Number); !ok {
+		return fmt.Errorf("value must be a string or number")
+	}
+	f.value = string(trimmed)
+	f.raw = append(json.RawMessage(nil), trimmed...)
+	f.set = true
+	return nil
+}
+
+func (f FlexibleString) MarshalJSON() ([]byte, error) {
+	if !f.set {
+		return []byte("null"), nil
+	}
+	if len(f.raw) > 0 {
+		return f.raw, nil
+	}
+	return json.Marshal(f.value)
+}
+
+func (f FlexibleString) String() string { return f.value }
+func (f FlexibleString) IsSet() bool    { return f.set }
+
+// PismoRequest is the Zero Balance webhook envelope sent by Pismo.
+type PismoRequest struct {
+	ID           string          `json:"id"`
+	Entity       string          `json:"entity"`
+	Fields       PismoFields     `json:"fields"`
+	CardMetadata json.RawMessage `json:"card_metadata,omitempty"`
+}
+
+func (r *PismoRequest) UnmarshalJSON(data []byte) error {
+	type alias PismoRequest
+	var aux alias
+	if err := decodeStrict(data, &aux); err != nil {
+		return err
+	}
+	*r = PismoRequest(aux)
+	return nil
+}
+
+// PismoFields contains the 65 fields documented for the Zero Balance webhook.
+type PismoFields struct {
+	MTI                               string           `json:"mti,omitempty"`
+	CardID                            *int64           `json:"card_id,omitempty"`
+	AccountID                         *int64           `json:"account_id,omitempty"`
+	AmountTransaction                 *Decimal         `json:"amount_transaction,omitempty"`
+	AmountLocal                       *Decimal         `json:"amount_local,omitempty"`
+	AmountSettlement                  *Decimal         `json:"amount_settlement,omitempty"`
+	TransactionTimestamp              string           `json:"transaction_timestamp,omitempty"`
+	ProcessingCode                    string           `json:"processing_code,omitempty"`
+	Currency                          string           `json:"currency,omitempty"`
+	PaymentCardBrand                  *string          `json:"payment_card_brand,omitempty"`
+	MerchantIDCode                    *string          `json:"merchant_id_code,omitempty"`
+	MerchantName                      *string          `json:"merchant_name,omitempty"`
+	MerchantCity                      *string          `json:"merchant_city,omitempty"`
+	MerchantStateOrCountryCode        *string          `json:"merchant_state_or_country_code,omitempty"`
+	MerchantTerminalID                *string          `json:"merchant_terminal_id,omitempty"`
+	ATChip                            *string          `json:"atc_chip,omitempty"`
+	ATDatabase                        *string          `json:"atc_database,omitempty"`
+	CVVData                           *string          `json:"cvv_data,omitempty"`
+	EntryMode                         *string          `json:"entry_mode,omitempty"`
+	MCC                               *string          `json:"mcc,omitempty"`
+	CardType                          *string          `json:"card_type,omitempty"`
+	CountryCode                       *string          `json:"country_code,omitempty"`
+	ChipValidation                    *bool            `json:"chip_validation,omitempty"`
+	PostalCode                        *string          `json:"postal_code,omitempty"`
+	ChipCryptogramInformationData     *string          `json:"chip_cryptogram_information_data,omitempty"`
+	ChipTransactionDate               *string          `json:"chip_transaction_date,omitempty"`
+	ChipTransactionType               *string          `json:"chip_transaction_type,omitempty"`
+	ChipAmountAuthorized              *string          `json:"chip_amount_authorized,omitempty"`
+	ChipTransactionCurrencyCode       *string          `json:"chip_transaction_currency_code,omitempty"`
+	ChipApplicationInterchangeProfile *string          `json:"chip_application_interchange_profile,omitempty"`
+	ChipTerminalCountryCode           *string          `json:"chip_terminal_country_code,omitempty"`
+	ChipCardholderVerificationMethod  *string          `json:"chip_cardholder_verification_method,omitempty"`
+	ChipTerminalCapabilities          *string          `json:"chip_terminal_capabilities,omitempty"`
+	ChipAmountOther                   *string          `json:"chip_amount_other,omitempty"`
+	ChipApplicationTransactionCounter *string          `json:"chip_application_transaction_counter,omitempty"`
+	CardholderPostalCode              *FlexibleString  `json:"cardholder_postal_code,omitempty"`
+	TransactionType                   *string          `json:"transaction_type,omitempty"`
+	NSU                               *string          `json:"nsu,omitempty"`
+	RetrievalReferenceNumber          *string          `json:"retrieval_reference_number,omitempty"`
+	AuthorizationCode                 string           `json:"authorization_code,omitempty"`
+	IncomingAuthorizationCode         *string          `json:"incoming_authorization_code,omitempty"`
+	ResponseCode                      string           `json:"response_code,omitempty"`
+	TerminalCapability                *string          `json:"terminal_capability,omitempty"`
+	TVR                               *string          `json:"tvr,omitempty"`
+	CVR                               *string          `json:"cvr,omitempty"`
+	NumberOfInstallments              *int64           `json:"number_of_installments,omitempty"`
+	NetworkScore                      *FlexibleDecimal `json:"network_score,omitempty"`
+	POSPostalCode                     *string          `json:"pos_postal_code,omitempty"`
+	AcquirerCode                      *string          `json:"acquirer_code,omitempty"`
+	DenialCode                        *string          `json:"denial_code,omitempty"`
+	FinancialNetworkCode              *string          `json:"financial_network_code,omitempty"`
+	BanknetReferenceNumber            *string          `json:"banknet_reference_number,omitempty"`
+	OriginalNetworkData               json.RawMessage  `json:"original_network_data,omitempty"`
+	CVVPresence                       *bool            `json:"cvv_presence,omitempty"`
+	PasswordPresent                   *bool            `json:"password_present,omitempty"`
+	AccountType                       *string          `json:"account_type,omitempty"`
+	ValidationResults                 json.RawMessage  `json:"validation_results,omitempty"`
+	ProgramID                         *int64           `json:"program_id,omitempty"`
+	TokenID                           *int64           `json:"token_id,omitempty"`
+	WalletID                          *string          `json:"wallet_id,omitempty"`
+	CardholderStreetNumber            *FlexibleString  `json:"cardholder_street_number,omitempty"`
+	CardholderStreetAddress           string           `json:"cardholder_street_address,omitempty"`
+	MatchAddress                      *bool            `json:"match_address,omitempty"`
+	MatchPostalCode                   *bool            `json:"match_postal_code,omitempty"`
+	NoAddressData                     *bool            `json:"no_address_data,omitempty"`
+}
+
+func (f *PismoFields) UnmarshalJSON(data []byte) error {
+	type alias PismoFields
+	var aux alias
+	if err := decodeStrict(data, &aux); err != nil {
+		return err
+	}
+	*f = PismoFields(aux)
+	return nil
+}
+
+// CardMetadataBlocks holds the known conditional JSON blocks inside
+// card_metadata, ready to be persisted in their own JSON columns.
+type CardMetadataBlocks struct {
+	AccountOwnerData             json.RawMessage
+	AdditionalServiceResultData  json.RawMessage
+	AdditionalServiceRequestData json.RawMessage
+}
+
+// Decision is the essential business response returned to Pismo and persisted
+// in the authorizations table.
+type Decision struct {
+	IsApproved         bool
+	ResponseCode       string
+	MerchantDenialCode string
+}
+
+func ApprovedDecision() Decision {
+	return Decision{IsApproved: true, ResponseCode: ResponseCodeApproved}
+}
+
+func FraudDeniedDecision() Decision {
+	return Decision{
+		IsApproved:         false,
+		ResponseCode:       ResponseCodeDenied,
+		MerchantDenialCode: MerchantDenialCodeDoNotTryAgain,
+	}
+}
+
+func InsufficientBalanceDecision() Decision {
+	return Decision{
+		IsApproved:         false,
+		ResponseCode:       ResponseCodeInsufficientBalance,
+		MerchantDenialCode: MerchantDenialCodeCannotApproveNow,
+	}
+}
+
+func DuplicateDecision() Decision {
+	return Decision{
+		IsApproved:         false,
+		ResponseCode:       ResponseCodeDuplicate,
+		MerchantDenialCode: MerchantDenialCodeDoNotTryAgain,
+	}
+}
+
+// Authorization is the persisted business decision for a Pismo request.
+type Authorization struct {
+	Request   PismoRequest
+	Decision  Decision
+	CreatedAt time.Time
+}
+
+// AuthorizationID returns the Pismo transaction id used as the unique key.
+func (a Authorization) AuthorizationID() string {
+	return a.Request.ID
+}
+
+// Validate checks the envelope, all 65 fields and the known conditional blocks
+// of card_metadata.
+func (r PismoRequest) Validate() error {
+	if strings.TrimSpace(r.ID) == "" {
+		return validationError("id")
+	}
+	if r.Entity != EntityTransaction {
+		return validationError("entity")
+	}
+	if err := r.Fields.Validate(); err != nil {
+		return err
+	}
+	return validateCardMetadata(r.CardMetadata)
+}
+
+// Validate checks presence, types and formats of the 65 Pismo fields.
+func (f PismoFields) Validate() error {
+	if !reMTI.MatchString(f.MTI) {
 		return validationError("mti")
 	}
-	if n := utf8.RuneCountInString(in.PAN); n < 1 || n > 255 {
-		return validationError("pan")
+	if f.CardID == nil {
+		return validationError("card_id")
 	}
-	if !reProcessingCode.MatchString(in.ProcessingCode) {
+	if f.AccountID == nil {
+		return validationError("account_id")
+	}
+	if f.AmountLocal == nil {
+		return validationError("amount_local")
+	}
+	if f.AmountSettlement == nil {
+		return validationError("amount_settlement")
+	}
+	if !validTransactionTimestamp(f.TransactionTimestamp) {
+		return validationError("transaction_timestamp")
+	}
+	if !validProcessingCode(f.ProcessingCode) {
 		return validationError("processing_code")
 	}
-	if in.TransactionAmount <= 0 {
-		return validationError("transaction_amount")
+	if !reCurrency.MatchString(f.Currency) {
+		return validationError("currency")
 	}
-	if !validTransmissionDateTime(in.TransmissionDateTime) {
-		return validationError("transmission_date_time")
+	if f.CardType != nil && !isOneOf(*f.CardType, "PLASTIC", "VIRTUAL", "TEMPORARY", "RECURRING") {
+		return validationError("card_type")
 	}
-	if !reSTAN.MatchString(in.STAN) {
-		return validationError("stan")
+	if !validFlexibleString(f.CardholderPostalCode) {
+		return validationError("cardholder_postal_code")
 	}
-	if !validLocalTimeDate(in.LocalTimeDate) {
-		return validationError("local_time_date")
+	if !reAuthorizationCode.MatchString(f.AuthorizationCode) {
+		return validationError("authorization_code")
 	}
-	if !validExpirationDate(in.ExpirationDate) {
-		return validationError("expiration_date")
+	if !reResponseCode.MatchString(f.ResponseCode) {
+		return validationError("response_code")
 	}
-	if !reMCC.MatchString(in.MCC) {
-		return validationError("mcc")
+	if !validJSONObject(f.OriginalNetworkData) {
+		return validationError("original_network_data")
 	}
-	if !rePOSEntryMode.MatchString(in.POSEntryMode) {
-		return validationError("pos_entry_mode")
+	if f.AccountType != nil && !isOneOf(*f.AccountType, "00", "10", "20", "30") {
+		return validationError("account_type")
 	}
-	if !reCardSequenceNumber.MatchString(in.CardSequenceNumber) {
-		return validationError("card_sequence_number")
+	if !validJSONArrayOfObjects(f.ValidationResults) {
+		return validationError("validation_results")
 	}
-	if !rePOSConditionCode.MatchString(in.POSConditionCode) {
-		return validationError("pos_condition_code")
+	if !validFlexibleString(f.CardholderStreetNumber) {
+		return validationError("cardholder_street_number")
 	}
-	if n := utf8.RuneCountInString(in.Track2Data); n < 1 || n > 255 {
-		return validationError("track_2_data")
-	}
-	if !reRRN.MatchString(in.RRN) {
-		return validationError("rrn")
-	}
-	if utf8.RuneCountInString(in.TerminalID) != 8 {
-		return validationError("terminal_id")
-	}
-	if utf8.RuneCountInString(in.MerchantID) != 15 {
-		return validationError("merchant_id")
-	}
-	if n := utf8.RuneCountInString(in.CardAcceptorNameLocation); n < 1 || n > 40 {
-		return validationError("card_acceptor_name_location")
-	}
-	if !reCurrencyCode.MatchString(in.CurrencyCode) {
-		return validationError("currency_code")
-	}
-	if n := utf8.RuneCountInString(in.PinData); n < 1 || n > 255 {
-		return validationError("pin_data")
-	}
-	if n := utf8.RuneCountInString(in.ICCEMVSystemRelatedData); n < 1 || n > 4096 {
-		return validationError("icc_emv_system_related_data")
+	if strings.TrimSpace(f.CardholderStreetAddress) == "" {
+		return validationError("cardholder_street_address")
 	}
 	return nil
 }
 
-// ToAuthorization converts a validated input into the domain entity.
-func (in AuthorizationInput) ToAuthorization() Authorization {
-	return Authorization{
-		MTI:                      in.MTI,
-		PAN:                      in.PAN,
-		ProcessingCode:           in.ProcessingCode,
-		TransactionAmount:        in.TransactionAmount,
-		TransmissionDateTime:     in.TransmissionDateTime,
-		STAN:                     in.STAN,
-		LocalTimeDate:            in.LocalTimeDate,
-		ExpirationDate:           in.ExpirationDate,
-		MCC:                      in.MCC,
-		POSEntryMode:             in.POSEntryMode,
-		CardSequenceNumber:       in.CardSequenceNumber,
-		POSConditionCode:         in.POSConditionCode,
-		Track2Data:               in.Track2Data,
-		RRN:                      in.RRN,
-		TerminalID:               in.TerminalID,
-		MerchantID:               in.MerchantID,
-		CardAcceptorNameLocation: in.CardAcceptorNameLocation,
-		CurrencyCode:             in.CurrencyCode,
-		PinData:                  in.PinData,
-		ICCEMVSystemRelatedData:  in.ICCEMVSystemRelatedData,
-	}
-}
-
-// Authorization is an approved transaction authorization.
-type Authorization struct {
-	MTI                      string
-	PAN                      string
-	ProcessingCode           string
-	TransactionAmount        int64
-	TransmissionDateTime     string
-	STAN                     string
-	LocalTimeDate            string
-	ExpirationDate           string
-	MCC                      string
-	POSEntryMode             string
-	CardSequenceNumber       string
-	POSConditionCode         string
-	Track2Data               string
-	RRN                      string
-	TerminalID               string
-	MerchantID               string
-	CardAcceptorNameLocation string
-	CurrencyCode             string
-	PinData                  string
-	ICCEMVSystemRelatedData  string
-	AuthorizationID          string
-	AuthorizationIDResponse  string
-	ResponseCode             string
-	CreatedAt                time.Time
-}
-
-type authorizationIDPayload struct {
-	MTI                  string `json:"mti"`
-	ProcessingCode       string `json:"processing_code"`
-	TransactionAmount    int64  `json:"transaction_amount"`
-	TransmissionDateTime string `json:"transmission_date_time"`
-	STAN                 string `json:"stan"`
-	CardSequenceNumber   string `json:"card_sequence_number"`
-	TerminalID           string `json:"terminal_id"`
-	MerchantID           string `json:"merchant_id"`
-	RRN                  string `json:"rrn"`
-}
-
-// ComputeAuthorizationID returns the deterministic UUIDv5 authorization_id
-// derived from the fixed namespace and the compact UTF-8 JSON payload of the
-// nine canonical fields.
-func (a Authorization) ComputeAuthorizationID() string {
-	payload := authorizationIDPayload{
-		MTI:                  a.MTI,
-		ProcessingCode:       a.ProcessingCode,
-		TransactionAmount:    a.TransactionAmount,
-		TransmissionDateTime: a.TransmissionDateTime,
-		STAN:                 a.STAN,
-		CardSequenceNumber:   a.CardSequenceNumber,
-		TerminalID:           a.TerminalID,
-		MerchantID:           a.MerchantID,
-		RRN:                  a.RRN,
-	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		// The payload contains only strings and an int64; json.Marshal cannot fail.
-		panic(err)
-	}
-	return uuid.NewSHA1(authorizationIDNamespaceUUID, data).String()
-}
-
-// ResponseMTI derives the ISO 8583 response MTI from a valid request MTI
-// (function position 0 -> 1: 0100 -> 0110, 0200 -> 0210, 0400 -> 0410).
-func ResponseMTI(mti string) string {
-	if !reMTI.MatchString(mti) {
+// AccountIDString returns the Pismo account id stringified for balances-api.
+func (f PismoFields) AccountIDString() string {
+	if f.AccountID == nil {
 		return ""
 	}
-	return mti[:2] + "1" + mti[3:]
+	return fmt.Sprintf("%d", *f.AccountID)
 }
 
-// AmountBRL converts the integer amount in cents to a decimal in reais.
-func (a Authorization) AmountBRL() decimal.Decimal {
-	return decimal.New(a.TransactionAmount, -2)
+// AmountSettlementFixed formats amount_settlement with two decimal places.
+func (f PismoFields) AmountSettlementFixed() string {
+	if f.AmountSettlement == nil {
+		return ""
+	}
+	return f.AmountSettlement.Decimal.StringFixed(2)
 }
 
-// AmountBRLString formats the amount in reais with two decimal places.
-func (a Authorization) AmountBRLString() string {
-	return a.AmountBRL().StringFixed(2)
-}
-
-// GenerateAuthorizationIDResponse returns a cryptographically random 6 character
-// uppercase alphanumeric authorization identifier.
-func GenerateAuthorizationIDResponse() (string, error) {
-	maxByte := 256 - (256 % len(authorizationIDAlphabet))
-	out := make([]byte, authorizationIDLength)
-	buf := make([]byte, 1)
-	for i := range out {
-		for {
-			if _, err := rand.Read(buf); err != nil {
-				return "", err
-			}
-			if int(buf[0]) < maxByte {
-				out[i] = authorizationIDAlphabet[int(buf[0])%len(authorizationIDAlphabet)]
-				break
-			}
+// TransactionTimestampTime parses the local timestamp accepted by validation.
+func (f PismoFields) TransactionTimestampTime() (time.Time, error) {
+	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
+		if parsed, err := time.Parse(layout, f.TransactionTimestamp); err == nil {
+			return parsed, nil
 		}
 	}
-	return string(out), nil
+	return time.Time{}, fmt.Errorf("invalid transaction_timestamp")
 }
 
-// MaskPAN keeps the first 6 and last 4 characters of the PAN, masking the
-// middle. Short values are fully masked to avoid exposing the whole PAN.
-func MaskPAN(pan string) string {
-	if pan == "" {
-		return ""
+// CardMetadataBlocks extracts the known conditional blocks from card_metadata.
+func (r PismoRequest) CardMetadataBlocks() CardMetadataBlocks {
+	var blocks CardMetadataBlocks
+	if !isJSONObject(r.CardMetadata) {
+		return blocks
 	}
-	runes := []rune(pan)
-	if len(runes) <= 10 {
-		return strings.Repeat("*", len(runes))
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(r.CardMetadata, &root); err != nil {
+		return blocks
 	}
-	return string(runes[:6]) + strings.Repeat("*", len(runes)-10) + string(runes[len(runes)-4:])
+	blocks.AccountOwnerData = nonNullRaw(root["account_owner_data"])
+	blocks.AdditionalServiceResultData = nonNullRaw(root["additional_service_result_data"])
+	blocks.AdditionalServiceRequestData = nonNullRaw(root["additional_service_request_data"])
+	return blocks
 }
 
-func validTransmissionDateTime(value string) bool {
-	if len(value) != 10 || !allDigits(value) {
-		return false
+func validateCardMetadata(raw json.RawMessage) error {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil
 	}
-	month, _ := twoDigits(value[0:2])
-	day, _ := twoDigits(value[2:4])
-	hour, _ := twoDigits(value[4:6])
-	minute, _ := twoDigits(value[6:8])
-	second, _ := twoDigits(value[8:10])
-	return month >= 1 && month <= 12 &&
-		day >= 1 && day <= 31 &&
-		hour >= 0 && hour <= 23 &&
-		minute >= 0 && minute <= 59 &&
-		second >= 0 && second <= 59
+	if !isJSONObject(raw) {
+		return validationError("card_metadata")
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return validationError("card_metadata")
+	}
+
+	accountNameRequest := ""
+	if reqRaw, ok := root["additional_service_request_data"]; ok && !isJSONNull(reqRaw) {
+		if !isJSONObject(reqRaw) {
+			return validationError("additional_service_request_data")
+		}
+		var req map[string]json.RawMessage
+		if err := json.Unmarshal(reqRaw, &req); err != nil {
+			return validationError("additional_service_request_data")
+		}
+		requestRaw, ok := req["account_name_request"]
+		if !ok || isJSONNull(requestRaw) {
+			return validationError("account_name_request")
+		}
+		var value string
+		if err := json.Unmarshal(requestRaw, &value); err != nil || (value != "I" && value != "Y") {
+			return validationError("account_name_request")
+		}
+		accountNameRequest = value
+	}
+
+	owners, ownerCount, err := parseAccountOwnerData(root["account_owner_data"])
+	if err != nil {
+		return validationError("account_owner_data")
+	}
+
+	resultObjects := make([]map[string]json.RawMessage, 0)
+	if resultRaw, ok := root["additional_service_result_data"]; ok && !isJSONNull(resultRaw) {
+		resultMap, err := parseJSONObject(resultRaw)
+		if err != nil {
+			return validationError("additional_service_result_data")
+		}
+		resultObjects = append(resultObjects, resultMap)
+	}
+	for _, owner := range owners {
+		if resultRaw, ok := owner["additional_service_result_data"]; ok && !isJSONNull(resultRaw) {
+			resultMap, err := parseJSONObject(resultRaw)
+			if err != nil {
+				return validationError("additional_service_result_data")
+			}
+			resultObjects = append(resultObjects, resultMap)
+		}
+	}
+
+	// Validate enums whenever the known fields are present.
+	for _, result := range resultObjects {
+		if err := validateResultEnums(result); err != nil {
+			return err
+		}
+	}
+
+	switch accountNameRequest {
+	case "Y":
+		if ownerCount == 0 {
+			return validationError("account_owner_data")
+		}
+		if len(resultObjects) == 0 {
+			return validationError("additional_service_result_data")
+		}
+		required := []string{
+			"full_name_account_match_decision",
+			"last_name_account_match_decision",
+			"middle_name_account_match_decision",
+			"first_name_account_match_decision",
+		}
+		for _, field := range required {
+			value, found := findResultField(resultObjects, field)
+			if !found {
+				return validationError(field)
+			}
+			if !isOneOf(value, "MATCH", "PARTIAL_MATCH", "NO_MATCH", "UNVERIFIED") {
+				return validationError(field)
+			}
+		}
+	case "I":
+		value, found := findResultField(resultObjects, "account_name_request_result")
+		if !found {
+			return validationError("account_name_request_result")
+		}
+		if !isOneOf(value, "NAME_MATCH_PERFORMED", "NAME_MATCH_NOT_PERFORMED", "NAME_MATCH_NOT_SUPPORTED") {
+			return validationError("account_name_request_result")
+		}
+	}
+
+	return nil
 }
 
-func validLocalTimeDate(value string) bool {
-	if len(value) != 10 || !allDigits(value) {
-		return false
+func decodeStrict(data []byte, out any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		return err
 	}
-	hour, _ := twoDigits(value[0:2])
-	minute, _ := twoDigits(value[2:4])
-	second, _ := twoDigits(value[4:6])
-	month, _ := twoDigits(value[6:8])
-	day, _ := twoDigits(value[8:10])
-	return hour >= 0 && hour <= 23 &&
-		minute >= 0 && minute <= 59 &&
-		second >= 0 && second <= 59 &&
-		month >= 1 && month <= 12 &&
-		day >= 1 && day <= 31
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return fmt.Errorf("trailing data after JSON value")
+	}
+	return nil
 }
 
-func validExpirationDate(value string) bool {
-	if len(value) != 4 || !allDigits(value) {
-		return false
+func parseAccountOwnerData(raw json.RawMessage) ([]map[string]json.RawMessage, int, error) {
+	if len(raw) == 0 || isJSONNull(raw) {
+		return nil, 0, nil
 	}
-	month, _ := twoDigits(value[2:4])
-	return month >= 1 && month <= 12
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' || !json.Valid(trimmed) {
+		return nil, 0, fmt.Errorf("account_owner_data must be an array")
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, 0, err
+	}
+	owners := make([]map[string]json.RawMessage, 0, len(items))
+	for _, item := range items {
+		owner, err := parseJSONObject(item)
+		if err != nil {
+			return nil, 0, err
+		}
+		owners = append(owners, owner)
+	}
+	return owners, len(items), nil
 }
 
-func allDigits(value string) bool {
+func parseJSONObject(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	if !isJSONObject(raw) {
+		return nil, fmt.Errorf("value must be a JSON object")
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+func validateResultEnums(result map[string]json.RawMessage) error {
+	decisions := []string{
+		"full_name_account_match_decision",
+		"last_name_account_match_decision",
+		"middle_name_account_match_decision",
+		"first_name_account_match_decision",
+	}
+	for _, field := range decisions {
+		raw, ok := result[field]
+		if !ok || isJSONNull(raw) {
+			continue
+		}
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil || !isOneOf(value, "MATCH", "PARTIAL_MATCH", "NO_MATCH", "UNVERIFIED") {
+			return validationError(field)
+		}
+	}
+	if raw, ok := result["account_name_request_result"]; ok && !isJSONNull(raw) {
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil || !isOneOf(value, "NAME_MATCH_PERFORMED", "NAME_MATCH_NOT_PERFORMED", "NAME_MATCH_NOT_SUPPORTED") {
+			return validationError("account_name_request_result")
+		}
+	}
+	return nil
+}
+
+func findResultField(results []map[string]json.RawMessage, field string) (string, bool) {
+	for _, result := range results {
+		raw, ok := result[field]
+		if !ok || isJSONNull(raw) {
+			continue
+		}
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return "", true
+		}
+		return value, true
+	}
+	return "", false
+}
+
+func validTransactionTimestamp(value string) bool {
 	if value == "" {
 		return false
 	}
-	for i := 0; i < len(value); i++ {
-		if value[i] < '0' || value[i] > '9' {
+	if _, err := time.Parse("2006-01-02T15:04:05", value); err == nil {
+		return true
+	}
+	if _, err := time.Parse("2006-01-02 15:04:05", value); err == nil {
+		return true
+	}
+	return false
+}
+
+func validProcessingCode(value string) bool {
+	return value == "00" || reProcessingCode.MatchString(value)
+}
+
+func validFlexibleString(value *FlexibleString) bool {
+	return value != nil && value.IsSet() && strings.TrimSpace(value.String()) != ""
+}
+
+func validJSONObject(raw json.RawMessage) bool {
+	if !isJSONObject(raw) {
+		return false
+	}
+	return json.Valid(raw)
+}
+
+func validJSONArrayOfObjects(raw json.RawMessage) bool {
+	if len(raw) == 0 || isJSONNull(raw) {
+		return true
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' || !json.Valid(trimmed) {
+		return false
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return false
+	}
+	for _, item := range items {
+		if !isJSONObject(item) {
 			return false
 		}
 	}
 	return true
 }
 
-func twoDigits(value string) (int, bool) {
-	if len(value) != 2 {
-		return 0, false
+func isJSONObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed)
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+func nonNullRaw(raw json.RawMessage) json.RawMessage {
+	if isJSONNull(raw) {
+		return nil
 	}
-	return int(value[0]-'0')*10 + int(value[1]-'0'), true
+	return raw
+}
+
+func isOneOf(value string, allowed ...string) bool {
+	for _, candidate := range allowed {
+		if value == candidate {
+			return true
+		}
+	}
+	return false
 }

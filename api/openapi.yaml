@@ -1,25 +1,30 @@
 openapi: 3.1.0
 info:
   title: Authorizer API
-  version: 1.0.0
-  summary: Autorização de transação por tenant.
+  version: 2.0.0
+  summary: Autorização de transação Pismo Zero Balance por tenant.
   description: >-
     Contrato HTTP do authorizer-api derivado da spec
-    001-autorizacao-de-transacao. O endpoint POST /v1/authorizations valida os
-    20 campos da requisição (incluindo mti no formato ^0[0-9]{3}$), calcula o
-    authorization_id UUIDv5 determinístico a partir dos 9 campos canônicos
-    (mti, processing_code, transaction_amount, transmission_date_time, stan,
-    card_sequence_number, terminal_id, merchant_id, rrn), consulta duplicidade
-    por authorization_id e executa o fluxo padrão único para todo MTI aceito
-    (incluindo 0400 e o merchant return 0100 com processing_code 200000): PIN,
-    antifraude, card-api e balances-api (bloqueio available DEBIT / blocked
-    CREDIT) em sequência, sem tratamento diferenciado por valor de MTI. Há
-    persistência transacional e publicação do evento authorization.approved no
-    SNS (event_data com authorization_id e mti do request). Toda resposta 201
-    inclui o mti de resposta derivado na posição de função (ex.: 0100 -> 0110,
-    0400 -> 0410); o authorization_id UUIDv5 não aparece no JSON de resposta.
-    Erros seguem o envelope {error} sem mti. Campos sensíveis (PAN, PIN block,
-    Track 2 e ICC/EMV) não são expostos em logs nem em respostas de erro.
+    001-autorizacao-de-transacao (revisão Zero Balance Pismo). O endpoint
+    POST /v1/authorizations recebe o envelope do webhook Zero Balance da Pismo
+    {id, entity, fields, card_metadata} com os 65 campos documentados de
+    fields, valida as regras Y/N/C e as variações conhecidas do sample,
+    rejeita campos desconhecidos no envelope/fields e chaves arbitrárias em
+    card_metadata são aceitas. O id Pismo é a chave única de duplicidade
+    (authorization_id na tabela authorizations). O fluxo interno é antifraude
+    (envelope completo) -> balances-api (account_id inteiro stringificado,
+    processing_code do payload, org_id=x-tenant, bloqueio de amount_settlement
+    em decimal com 2 casas) -> MySQL -> SNS somente em aprovações
+    (authorization.approved). Não há PIN nem card-api. A resposta de negócio é
+    HTTP 200 com apenas is_approved, response_code e merchant_denial_code
+    (omitido na aprovação): aprovação 00; antifraude 05/03; saldo insuficiente
+    51/02; duplicidade 94/03. Erros retornam 400 ou 5xx com {"error":"..."}.
+    O header x-cid é opcional na requisição; quando ausente é gerado um UUID e
+    sempre devolvido no header da resposta, inclusive em erros. O deadline
+    total é de 2 segundos. O contrato legado de 20 campos é rejeitado com 400.
+    Campos sensíveis (cvv_data, chip_cryptogram_information_data,
+    card_metadata, dados do portador) não são gravados em logs nem expostos em
+    respostas de erro.
   contact:
     name: Clodoaldo Marques
     url: https://github.com/clodoaldomarques/authorizer-api
@@ -34,7 +39,7 @@ tags:
   - name: health
     description: Verificações de disponibilidade
   - name: authorizations
-    description: Autorização de transações de cartão
+    description: Autorização de transações de cartão (webhook Zero Balance Pismo)
 paths:
   /health/live:
     get:
@@ -67,25 +72,32 @@ paths:
       tags:
         - authorizations
       operationId: authorizeTransaction
-      summary: Autoriza uma transação
+      summary: Autoriza uma transação (webhook Zero Balance Pismo)
       description: >-
-        Valida os 20 campos obrigatórios (incluindo mti no formato
-        ^0[0-9]{3}$), calcula o authorization_id UUIDv5 determinístico
-        (namespace fixo fb28686a-3a0a-54e7-99e6-4ae20c3bce32 + JSON compacto
-        dos 9 campos canônicos), verifica duplicidade por authorization_id,
-        autentica o PIN, avalia antifraude, consulta o account_id no card-api,
-        bloqueia o valor no balances-api (available DEBIT com
-        consider_available_balance e blocked CREDIT), persiste a autorização
-        aprovada em transação, publica o evento authorization.approved no SNS
-        com authorization_id e mti do request em event_data e faz commit
-        somente após o SNS. Todo MTI aceito, incluindo 0400 e o merchant return
-        mti=0100 com processing_code=200000, segue esse fluxo padrão único e
-        independente. O
-        deadline total é fixo em 2 segundos. Aprovações e recusas de negócio
-        respondem 201 com mti de resposta derivado (ex.: 0100 -> 0110, 0400 ->
-        0410); na aprovação o authorization_id_response é retornado, nas
-        recusas apenas mti e response_code. Duplicidade responde 201/94 sem
-        authorization_id_response e sem efeitos.
+        Valida o envelope Pismo {id, entity, fields, card_metadata} e os 65
+        campos de fields conforme a coluna Req da Pismo (Y obrigatório, N
+        opcional, C condicional), tipos/formatos e variações equivalentes do
+        sample (processing_code "00" ou 6 dígitos; entry_mode opcional;
+        cardholder_postal_code/cardholder_street_number/network_score string
+        ou número; transaction_timestamp com T ou espaço sem TZ;
+        original_network_data objeto obrigatório). Campos desconhecidos no
+        envelope/fields são rejeitados; card_metadata é objeto livre com
+        validação dos blocos condicionais conhecidos (account_owner_data,
+        additional_service_result_data, additional_service_request_data).
+        Verifica duplicidade pelo id Pismo antes das integrações, chama o
+        antifraude com o envelope completo, chama o balances-api após
+        aprovação antifraude e persiste todas as decisões de negócio
+        (aprovações, recusas antifraude 05/03 e saldo insuficiente 51/02) na
+        tabela authorizations. Aprovações inserem true/00 e publicam o evento
+        authorization.approved no SNS na mesma transação, com commit somente
+        após o sucesso do SNS (falha do SNS faz rollback e retorna 503).
+        Recusas de negócio são persistidas sem SNS; duplicidade, validação e
+        falhas técnicas não persistem nem publicam. O deadline total é fixo
+        em 2 segundos. A resposta de negócio é HTTP 200 com is_approved,
+        response_code e merchant_denial_code (omitido na aprovação); erros
+        retornam {"error":"..."} com status 400/504/503/502/500. O header
+        x-cid recebido ou gerado é devolvido em todas as respostas. O
+        contrato legado de 20 campos é rejeitado com 400.
       parameters:
         - $ref: '#/components/parameters/XTenant'
         - $ref: '#/components/parameters/XCID'
@@ -94,96 +106,158 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/AuthorizationRequest'
-            example:
-              mti: '0100'
-              pan: '4111111111111111'
-              processing_code: '003000'
-              transaction_amount: 1234
-              transmission_date_time: '1227120000'
-              stan: '000123'
-              local_time_date: '1200001227'
-              expiration_date: '3012'
-              mcc: '5411'
-              pos_entry_mode: '051'
-              card_sequence_number: '001'
-              pos_condition_code: '00'
-              track_2_data: '4111111111111111=30121010000000000000'
-              rrn: '123456789012'
-              terminal_id: 'TERM0001'
-              merchant_id: 'MERCHANT0000001'
-              card_acceptor_name_location: 'LOJA EXEMPLO SAO PAULO BR'
-              currency_code: '986'
-              pin_data: 'ABCDEF0123456789'
-              icc_emv_system_related_data: '9F2608A1B2C3D4E5F607'
+              $ref: '#/components/schemas/PismoRequest'
+            examples:
+              pismoSample:
+                summary: Sample Pismo Zero Balance
+                value:
+                  id: '1111'
+                  entity: transaction
+                  fields:
+                    mti: '0100'
+                    card_id: 1234
+                    account_id: 1234
+                    amount_transaction: 10
+                    amount_local: 10
+                    amount_settlement: 10
+                    transaction_timestamp: '2019-05-09 15:52:00'
+                    processing_code: '00'
+                    payment_card_brand: Mastercard
+                    currency: '986'
+                    merchant_id_code: '687555537877464'
+                    merchant_name: PISMO
+                    merchant_city: SAO PAULO
+                    merchant_state_or_country_code: BRA
+                    merchant_terminal_id: '12300004'
+                    atc_chip: '43'
+                    atc_database: '[748,652,998]'
+                    cvv_data: CVV_PRESENT
+                    entry_mode: '051'
+                    mcc: '5411'
+                    card_type: PLASTIC
+                    country_code: '076'
+                    chip_validation: true
+                    postal_code: '31404'
+                    chip_cryptogram_information_data: '80'
+                    chip_transaction_date: '190425'
+                    chip_transaction_type: chip
+                    chip_amount_authorized: '000000000010'
+                    chip_transaction_currency_code: '0076'
+                    chip_application_interchange_profile: '0076'
+                    chip_terminal_country_code: '076'
+                    chip_cardholder_verification_method: '420300'
+                    chip_terminal_capabilities: E0F0C8
+                    chip_amount_other: '0'
+                    chip_application_transaction_counter: '3900'
+                    cardholder_postal_code: 12345
+                    transaction_type: '00'
+                    nsu: '15469'
+                    retrieval_reference_number: '5600001085571'
+                    authorization_code: ABCD12
+                    incoming_authorization_code: ABCD12
+                    response_code: '00'
+                    terminal_capability: '051'
+                    tvr: '0000248000'
+                    cvr: '0110A040002A00000000000000000000FF'
+                    number_of_installments: 3
+                    network_score: '0'
+                    pos_postal_code: '22222222'
+                    acquirer_code: '000'
+                    denial_code: CED
+                    financial_network_code: ABC
+                    banknet_reference_number: '123456'
+                    original_network_data: {}
+                    cvv_presence: true
+                    password_present: true
+                    account_type: '30'
+                    validation_results:
+                      - name: ARQC
+                        status: APPROVED
+                        reason: NO_CRYPTOGRAM
+                        description: No cryptogram present
+                    program_id: 0
+                    token_id: 1234
+                    wallet_id: '1234'
+                    cardholder_street_number: 999
+                    cardholder_street_address: Production St.
+                    match_address: true
+                    match_postal_code: true
+                    no_address_data: false
+                  card_metadata:
+                    arbitrary_key:
+                      nested: true
+                    account_owner_data:
+                      - account_owner_type: PRIMARY_OWNER
+                        account_owner_name_first: FirstName
+                        account_owner_name_middle: MiddleName
+                        account_owner_name_last: LastName
+                    additional_service_request_data:
+                      account_name_request: I
+                    additional_service_result_data:
+                      account_name_request_result: NAME_MATCH_PERFORMED
       responses:
-        '201':
+        '200':
           description: >-
-            Aprovada (com mti de resposta, authorization_id_response e
-            response_code 00) ou recusa de negócio (com mti de resposta e
-            apenas response_code 55, 05, 51 ou 94, sem
-            authorization_id_response).
+            Decisão de negócio: aprovação (00, merchant_denial_code omitido),
+            recusa antifraude (05/03), saldo insuficiente (51/02) ou
+            duplicidade (94/03). Aprovações e recusas antifraude/saldo são
+            persistidas; duplicidade não cria novo registro nem publica evento.
+          headers:
+            x-cid:
+              $ref: '#/components/headers/XCIDResponse'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorizationResponse'
               examples:
                 approved:
-                  summary: Autorização aprovada (mti de requisição 0100)
+                  summary: Autorização aprovada
                   value:
-                    mti: '0110'
-                    authorization_id_response: ABC123
+                    is_approved: true
                     response_code: '00'
-                approvedWith0400:
-                  summary: MTI 0400 no fluxo padrão de autorização (mti de resposta 0410)
-                  value:
-                    mti: '0410'
-                    authorization_id_response: ABC123
-                    response_code: '00'
-                invalidPin:
-                  summary: PIN inválido
-                  value:
-                    mti: '0110'
-                    response_code: '55'
                 fraudDenied:
-                  summary: Recusa antifraude
+                  summary: Recusa antifraude (persistida, sem SNS)
                   value:
-                    mti: '0110'
+                    is_approved: false
                     response_code: '05'
-                cardNotFound:
-                  summary: Cartão não encontrado
-                  value:
-                    mti: '0110'
-                    response_code: '05'
+                    merchant_denial_code: '03'
                 insufficientBalance:
-                  summary: Saldo insuficiente
+                  summary: Saldo insuficiente (persistido, sem SNS)
                   value:
-                    mti: '0110'
+                    is_approved: false
                     response_code: '51'
+                    merchant_denial_code: '02'
                 duplicate:
-                  summary: Autorização duplicada (authorization_id UUIDv5 já existente)
+                  summary: Duplicidade (id Pismo já persistido ou conflito 1062)
                   value:
-                    mti: '0110'
+                    is_approved: false
                     response_code: '94'
+                    merchant_denial_code: '03'
         '400':
-          description: JSON inválido ou campo obrigatório ausente/inválido
+          description: >-
+            JSON inválido, campo Y ausente, campo desconhecido no
+            envelope/fields, entity inválido, tipo/condição inválida ou
+            payload legado de 20 campos.
+          headers:
+            x-cid:
+              $ref: '#/components/headers/XCIDResponse'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
               examples:
                 invalidPayload:
-                  summary: JSON inválido ou tipo inválido
+                  summary: JSON inválido, campo desconhecido ou payload legado
                   value:
                     error: invalid payload
                 validationFailed:
                   summary: Campo ausente ou fora das regras
                   value:
-                    error: 'validation failed: pan'
-                validationFailedMTI:
-                  summary: MTI fora de ^0[0-9]{3}$
-                  value:
                     error: 'validation failed: mti'
+                cardMetadataConditional:
+                  summary: Bloco condicional de card_metadata inválido
+                  value:
+                    error: 'validation failed: account_name_request_result'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':
@@ -210,7 +284,7 @@ components:
       description: >-
         Tenant confiável. O Kong o injeta a partir do JWT e remove o valor
         enviado pelo cliente. Ao chamar o serviço direto, é obrigatório (401
-        quando ausente).
+        quando ausente). Propagado ao antifraude, balances-api e evento SNS.
       schema:
         type: string
       example: TN-12345678
@@ -219,22 +293,33 @@ components:
       in: header
       required: false
       description: >-
-        Correlation id recebido, propagado às integrações externas e ao evento
-        SNS (x_cid).
+        Correlation ID opcional. Se ausente, o authorizer-api gera um UUID e o
+        devolve no header x-cid da resposta em todas as respostas (inclusive
+        erros), propagando-o às integrações e ao evento.
+      schema:
+        type: string
+      example: 0f4d2b1a-6c3e-4d5f-8a9b-0c1d2e3f4a5b
+  headers:
+    XCIDResponse:
+      description: Correlation ID recebido ou gerado (UUID) para a requisição.
       schema:
         type: string
       example: 0f4d2b1a-6c3e-4d5f-8a9b-0c1d2e3f4a5b
   responses:
     Unauthorized:
-      description: x-tenant ausente (middleware de auth)
+      description: x-tenant ausente ou token inválido (middleware de auth)
+      headers:
+        x-cid:
+          $ref: '#/components/headers/XCIDResponse'
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
-          example:
-            error: missing tenant
     InternalServerError:
-      description: Falha interna não mapeada
+      description: Falha interna (sem persistência nem evento)
+      headers:
+        x-cid:
+          $ref: '#/components/headers/XCIDResponse'
       content:
         application/json:
           schema:
@@ -242,7 +327,10 @@ components:
           example:
             error: internal server error
     BadGateway:
-      description: Resposta inválida de serviço externo
+      description: Resposta inválida de serviço externo (sem persistência nem evento)
+      headers:
+        x-cid:
+          $ref: '#/components/headers/XCIDResponse'
       content:
         application/json:
           schema:
@@ -250,7 +338,12 @@ components:
           example:
             error: invalid dependency response
     ServiceUnavailable:
-      description: Serviço externo indisponível ou falha no SNS
+      description: >-
+        Serviço externo indisponível ou falha ao publicar no SNS (rollback,
+        sem persistência nem evento)
+      headers:
+        x-cid:
+          $ref: '#/components/headers/XCIDResponse'
       content:
         application/json:
           schema:
@@ -258,7 +351,10 @@ components:
           example:
             error: dependency unavailable
     GatewayTimeout:
-      description: Timeout de serviço externo ou deadline total de 2s excedido
+      description: Timeout externo ou limite total de 2s (sem persistência nem evento)
+      headers:
+        x-cid:
+          $ref: '#/components/headers/XCIDResponse'
       content:
         application/json:
           schema:
@@ -266,155 +362,275 @@ components:
           example:
             error: dependency timeout
   schemas:
-    AuthorizationRequest:
+    PismoRequest:
       type: object
-      description: >-
-        Os 20 campos de entrada. O authorization_id UUIDv5 técnico é calculado
-        no domínio com namespace fixo fb28686a-3a0a-54e7-99e6-4ae20c3bce32 e
-        JSON compacto dos 9 campos canônicos (mti, processing_code,
-        transaction_amount em centavos, transmission_date_time, stan,
-        card_sequence_number, terminal_id, merchant_id e rrn); ele é persistido
-        e publicado no evento, mas não aparece na resposta HTTP.
+      description: Envelope do webhook Zero Balance da Pismo.
+      additionalProperties: false
+      required:
+        - id
+        - entity
+        - fields
+      properties:
+        id:
+          type: string
+          description: Database transaction ID da Pismo; chave única de duplicidade (authorization_id).
+          minLength: 1
+        entity:
+          type: string
+          enum:
+            - transaction
+        fields:
+          $ref: '#/components/schemas/PismoFields'
+        card_metadata:
+          type: object
+          additionalProperties: true
+          description: >-
+            Objeto JSON livre do cartão. Chaves arbitrárias são aceitas; os
+            blocos condicionais conhecidos account_owner_data,
+            additional_service_result_data e additional_service_request_data
+            são validados quando presentes.
+    PismoFields:
+      type: object
+      description: Os 65 campos documentados de fields (regras Y/N/C da Pismo).
       additionalProperties: false
       required:
         - mti
-        - pan
+        - card_id
+        - account_id
+        - amount_local
+        - amount_settlement
+        - transaction_timestamp
         - processing_code
-        - transaction_amount
-        - transmission_date_time
-        - stan
-        - local_time_date
-        - expiration_date
-        - mcc
-        - pos_entry_mode
-        - card_sequence_number
-        - pos_condition_code
-        - track_2_data
-        - rrn
-        - terminal_id
-        - merchant_id
-        - card_acceptor_name_location
-        - currency_code
-        - pin_data
-        - icc_emv_system_related_data
+        - currency
+        - cardholder_postal_code
+        - authorization_code
+        - response_code
+        - original_network_data
+        - cardholder_street_number
+        - cardholder_street_address
       properties:
         mti:
           type: string
-          pattern: '^0[0-9]{3}$'
-          description: >-
-            Message Type Indicator com 4 dígitos começando por 0. Todo MTI
-            aceito segue o fluxo padrão de autorização (incluindo 0400 e 0100
-            com processing_code 200000); o mti de resposta é derivado na
-            posição de função (ex.: 0100 -> 0110, 0400 -> 0410) e o mti do
-            request é mantido no evento e persistido.
-          example: '0100'
-        pan:
-          type: string
-          minLength: 1
-          maxLength: 255
-          description: PAN do cartão (sensível; mascarado em logs).
-        processing_code:
-          type: string
-          pattern: '^[0-9]{6}$'
-        transaction_amount:
+          pattern: '^[0-9]{4}$'
+          description: 'MTI de 4 dígitos (ex.: 0100, 0110, 0120).'
+        card_id:
           type: integer
           format: int64
-          minimum: 1
-          description: Valor em centavos; aceita apenas inteiro > 0.
-        transmission_date_time:
+          description: ID do cartão na Pismo.
+        account_id:
+          type: integer
+          format: int64
+          description: ID da conta na Pismo; enviado stringificado ao balances-api.
+        amount_transaction:
+          type: number
+          description: Valor na moeda do portador (DECIMAL(18,2)); opcional.
+        amount_local:
+          type: number
+          description: Valor na moeda do estabelecimento (DECIMAL(18,2)).
+        amount_settlement:
+          type: number
+          description: >-
+            Valor na moeda de liquidação (DECIMAL(18,2)); usado no bloqueio
+            do balances-api com 2 casas.
+        transaction_timestamp:
           type: string
-          pattern: '^[0-9]{10}$'
-          description: MMDDhhmmss (mês 01-12, dia 01-31, hora 00-23, min/seg 00-59).
-        stan:
+          description: >-
+            Data/hora local sem TZ: yyyy-MM-ddThh:mm:ss ou
+            yyyy-MM-dd hh:mm:ss.
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}$'
+        processing_code:
           type: string
-          pattern: '^[0-9]{6}$'
-        local_time_date:
+          description: >-
+            Código de processamento Pismo: "00" (sample) ou código de 6
+            dígitos.
+          pattern: '^(00|[0-9]{6})$'
+        currency:
           type: string
-          pattern: '^[0-9]{10}$'
-          description: hhmmssMMDD (hora 00-23, min/seg 00-59, mês 01-12, dia 01-31).
-        expiration_date:
-          type: string
-          pattern: '^[0-9]{4}$'
-          description: AAMM (mês 01-12).
+          pattern: '^[0-9]{3}$'
+          description: 'Moeda ISO 4217 (ex.: 986).'
+        payment_card_brand:
+          type: [string, 'null']
+          description: Bandeira (Visa/Mastercard) ou null.
+        merchant_id_code:
+          type: [string, 'null']
+        merchant_name:
+          type: [string, 'null']
+        merchant_city:
+          type: [string, 'null']
+        merchant_state_or_country_code:
+          type: [string, 'null']
+        merchant_terminal_id:
+          type: [string, 'null']
+        atc_chip:
+          type: [string, 'null']
+        atc_database:
+          type: [string, 'null']
+        cvv_data:
+          type: [string, 'null']
+          description: Dado de CVV; nunca logado.
+        entry_mode:
+          type: [string, 'null']
+          description: Modo de entrada do PAN; opcional (Req=N).
         mcc:
+          type: [string, 'null']
+        card_type:
+          type: [string, 'null']
+          enum: [PLASTIC, VIRTUAL, TEMPORARY, RECURRING, null]
+        country_code:
+          type: [string, 'null']
+        chip_validation:
+          type: [boolean, 'null']
+        postal_code:
+          type: [string, 'null']
+        chip_cryptogram_information_data:
+          type: [string, 'null']
+          description: Dados do criptograma do chip ou null; nunca logado.
+        chip_transaction_date:
+          type: [string, 'null']
+        chip_transaction_type:
+          type: [string, 'null']
+        chip_amount_authorized:
+          type: [string, 'null']
+        chip_transaction_currency_code:
+          type: [string, 'null']
+        chip_application_interchange_profile:
+          type: [string, 'null']
+        chip_terminal_country_code:
+          type: [string, 'null']
+        chip_cardholder_verification_method:
+          type: [string, 'null']
+        chip_terminal_capabilities:
+          type: [string, 'null']
+        chip_amount_other:
+          type: [string, 'null']
+        chip_application_transaction_counter:
+          type: [string, 'null']
+        cardholder_postal_code:
+          oneOf:
+            - type: string
+            - type: number
+          description: CEP do portador para AVS; aceita string ou número.
+        transaction_type:
+          type: [string, 'null']
+        nsu:
+          type: [string, 'null']
+        retrieval_reference_number:
+          type: [string, 'null']
+        authorization_code:
           type: string
-          pattern: '^[0-9]{4}$'
-        pos_entry_mode:
-          type: string
-          pattern: '^[0-9]{3}$'
-        card_sequence_number:
-          type: string
-          pattern: '^[0-9]{3}$'
-        pos_condition_code:
-          type: string
-          pattern: '^[0-9]{2}$'
-        track_2_data:
-          type: string
-          minLength: 1
-          maxLength: 255
-          description: Track 2 (sensível; nunca logado).
-        rrn:
-          type: string
-          pattern: '^[A-Za-z0-9]{12}$'
-        terminal_id:
-          type: string
-          minLength: 8
-          maxLength: 8
-        merchant_id:
-          type: string
-          minLength: 15
-          maxLength: 15
-        card_acceptor_name_location:
-          type: string
-          minLength: 1
-          maxLength: 40
-        currency_code:
-          type: string
-          pattern: '^[0-9]{3}$'
-          description: Código ISO 4217.
-        pin_data:
-          type: string
-          minLength: 1
-          maxLength: 255
-          description: PIN block (sensível; nunca logado).
-        icc_emv_system_related_data:
-          type: string
-          minLength: 1
-          maxLength: 4096
-          description: Dados ICC/EMV (sensível; nunca logado).
-    AuthorizationResponse:
-      type: object
-      required:
-        - mti
-        - response_code
-      properties:
-        mti:
-          type: string
-          pattern: '^[01][0-9]{3}$'
-          description: >-
-            MTI de resposta derivado do request pela posição de função
-            (ex.: 0100 -> 0110, 0200 -> 0210, 0400 -> 0410). Presente em todas
-            as respostas HTTP 201; ausente nos corpos de erro.
-          example: '0110'
-        authorization_id_response:
-          type: string
-          pattern: '^[A-Z0-9]{6}$'
-          description: >-
-            Presente apenas na aprovação (response_code 00), omitido nas
-            recusas de negócio. O authorization_id UUIDv5 técnico não aparece
-            na resposta HTTP.
+          pattern: '^[A-Za-z0-9]{6}$'
+          description: Código de autorização alfanumérico de 6 caracteres.
+        incoming_authorization_code:
+          type: [string, 'null']
+          description: Código original da rede (C); presente quando fornecido.
         response_code:
           type: string
-          enum:
-            - '00'
-            - '05'
-            - '51'
-            - '55'
-            - '94'
+          pattern: '^[0-9]{2}$'
+          description: >-
+            Código de resposta de rede (ex.: 00, 51, 57, 96); persistido em
+            network_response_code, distinto da decisão.
+        terminal_capability:
+          type: [string, 'null']
+        tvr:
+          type: [string, 'null']
+        cvr:
+          type: [string, 'null']
+        number_of_installments:
+          type: [integer, 'null']
+          format: int64
+        network_score:
+          oneOf:
+            - type: number
+            - type: string
+          description: Score da rede; aceita número ou string (sample usa "0").
+        pos_postal_code:
+          type: [string, 'null']
+        acquirer_code:
+          type: [string, 'null']
+        denial_code:
+          type: [string, 'null']
+          description: Código de motivo de negação do payload, não a decisão do authorizer-api.
+        financial_network_code:
+          type: [string, 'null']
+        banknet_reference_number:
+          type: [string, 'null']
+        original_network_data:
+          type: object
+          additionalProperties: true
+          description: Mensagem ISO-8583 bruta sem campos sensíveis; objeto obrigatório (pode ser {}).
+        cvv_presence:
+          type: [boolean, 'null']
+        password_present:
+          type: [boolean, 'null']
+        account_type:
+          type: [string, 'null']
+          enum: ['00', '10', '20', '30', null]
+          description: '00 não especificada, 10 poupança, 20 corrente, 30 crédito.'
+        validation_results:
+          type: [array, 'null']
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              name:
+                type: string
+              status:
+                type: string
+              reason:
+                type: string
+              description:
+                type: string
+          description: Lista de validações executadas (name, status, reason, description).
+        program_id:
+          type: [integer, 'null']
+          format: int64
+        token_id:
+          type: [integer, 'null']
+          format: int64
+        wallet_id:
+          type: [string, 'null']
+        cardholder_street_number:
+          oneOf:
+            - type: string
+            - type: number
+          description: Número do endereço do portador para AVS; aceita string ou número.
+        cardholder_street_address:
+          type: string
+          minLength: 1
+        match_address:
+          type: [boolean, 'null']
+        match_postal_code:
+          type: [boolean, 'null']
+        no_address_data:
+          type: [boolean, 'null']
+    AuthorizationResponse:
+      type: object
+      description: Resposta essencial de negócio (HTTP 200).
+      additionalProperties: false
+      required:
+        - is_approved
+        - response_code
+      properties:
+        is_approved:
+          type: boolean
+          description: true na aprovação; false em recusas antifraude, saldo e duplicidade.
+        response_code:
+          type: string
+          enum: ['00', '05', '51', '94']
+          description: '00 aprovada; 05 antifraude; 51 saldo insuficiente; 94 duplicidade.'
+        merchant_denial_code:
+          type: string
+          enum: ['02', '03']
+          description: >-
+            03 para antifraude e duplicidade; 02 para saldo insuficiente;
+            omitido na aprovação.
     ErrorResponse:
       type: object
+      description: Erro de validação ou técnico, sem detalhes internos.
+      additionalProperties: false
       required:
         - error
       properties:
         error:
           type: string
+          description: Mensagem curta (invalid payload, validation failed <campo>, dependency timeout, dependency unavailable, invalid dependency response, internal server error).

@@ -61,11 +61,15 @@ func (c *Client) Block(ctx context.Context, req ports.BalanceBlockRequest, meta 
 			Rules:     []string{},
 		},
 	}
+	orgID := req.OrgID
+	if orgID == "" {
+		orgID = meta.Tenant
+	}
 	status, raw, err := c.http.PostJSON(ctx, path, meta.CID, meta.Tenant, entryRequest{
 		CorrelationID:  req.CorrelationID,
 		ProcessingCode: req.ProcessingCode,
 		AccountID:      req.AccountID,
-		OrgID:          req.OrgID,
+		OrgID:          orgID,
 		Impacts:        impacts,
 	})
 	if err != nil {

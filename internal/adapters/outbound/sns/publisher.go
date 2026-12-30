@@ -2,6 +2,7 @@ package sns
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -22,7 +23,7 @@ type SNSAPI interface {
 }
 
 // Publisher publishes approved authorization events without logging the event
-// payload (which contains PAN, PIN block, Track 2 and ICC/EMV data).
+// payload (which contains card metadata and cardholder data).
 type Publisher struct {
 	client   SNSAPI
 	topicARN string
@@ -51,32 +52,16 @@ func newPublisher(client SNSAPI, topicARN string) *Publisher {
 }
 
 type eventData struct {
-	MTI                      string `json:"mti"`
-	PAN                      string `json:"pan"`
-	ProcessingCode           string `json:"processing_code"`
-	TransactionAmount        int64  `json:"transaction_amount"`
-	TransmissionDateTime     string `json:"transmission_date_time"`
-	STAN                     string `json:"stan"`
-	LocalTimeDate            string `json:"local_time_date"`
-	ExpirationDate           string `json:"expiration_date"`
-	MCC                      string `json:"mcc"`
-	POSEntryMode             string `json:"pos_entry_mode"`
-	CardSequenceNumber       string `json:"card_sequence_number"`
-	POSConditionCode         string `json:"pos_condition_code"`
-	Track2Data               string `json:"track_2_data"`
-	RRN                      string `json:"rrn"`
-	TerminalID               string `json:"terminal_id"`
-	MerchantID               string `json:"merchant_id"`
-	CardAcceptorNameLocation string `json:"card_acceptor_name_location"`
-	CurrencyCode             string `json:"currency_code"`
-	PinData                  string `json:"pin_data"`
-	ICCEMVSystemRelatedData  string `json:"icc_emv_system_related_data"`
-	AuthorizationID          string `json:"authorization_id"`
-	AuthorizationIDResponse  string `json:"authorization_id_response"`
-	ResponseCode             string `json:"response_code"`
-	CreatedAt                string `json:"created_at"`
-	XCID                     string `json:"x_cid"`
-	XTenant                  string `json:"x_tenant"`
+	ID                 string             `json:"id"`
+	Entity             string             `json:"entity"`
+	Fields             domain.PismoFields `json:"fields"`
+	CardMetadata       json.RawMessage    `json:"card_metadata,omitempty"`
+	IsApproved         bool               `json:"is_approved"`
+	ResponseCode       string             `json:"response_code"`
+	MerchantDenialCode string             `json:"merchant_denial_code,omitempty"`
+	CreatedAt          string             `json:"created_at"`
+	XCID               string             `json:"x_cid"`
+	XTenant            string             `json:"x_tenant"`
 }
 
 func (p *Publisher) Publish(ctx context.Context, auth domain.Authorization, meta ports.RequestMetadata) error {
@@ -84,32 +69,16 @@ func (p *Publisher) Publish(ctx context.Context, auth domain.Authorization, meta
 		EventID:   p.newID(),
 		EventType: eventTypeApproved,
 		EventData: eventData{
-			MTI:                      auth.MTI,
-			PAN:                      auth.PAN,
-			ProcessingCode:           auth.ProcessingCode,
-			TransactionAmount:        auth.TransactionAmount,
-			TransmissionDateTime:     auth.TransmissionDateTime,
-			STAN:                     auth.STAN,
-			LocalTimeDate:            auth.LocalTimeDate,
-			ExpirationDate:           auth.ExpirationDate,
-			MCC:                      auth.MCC,
-			POSEntryMode:             auth.POSEntryMode,
-			CardSequenceNumber:       auth.CardSequenceNumber,
-			POSConditionCode:         auth.POSConditionCode,
-			Track2Data:               auth.Track2Data,
-			RRN:                      auth.RRN,
-			TerminalID:               auth.TerminalID,
-			MerchantID:               auth.MerchantID,
-			CardAcceptorNameLocation: auth.CardAcceptorNameLocation,
-			CurrencyCode:             auth.CurrencyCode,
-			PinData:                  auth.PinData,
-			ICCEMVSystemRelatedData:  auth.ICCEMVSystemRelatedData,
-			AuthorizationID:          auth.AuthorizationID,
-			AuthorizationIDResponse:  auth.AuthorizationIDResponse,
-			ResponseCode:             auth.ResponseCode,
-			CreatedAt:                auth.CreatedAt.UTC().Format(time.RFC3339),
-			XCID:                     meta.CID,
-			XTenant:                  meta.Tenant,
+			ID:                 auth.Request.ID,
+			Entity:             auth.Request.Entity,
+			Fields:             auth.Request.Fields,
+			CardMetadata:       auth.Request.CardMetadata,
+			IsApproved:         auth.Decision.IsApproved,
+			ResponseCode:       auth.Decision.ResponseCode,
+			MerchantDenialCode: auth.Decision.MerchantDenialCode,
+			CreatedAt:          auth.CreatedAt.UTC().Format(time.RFC3339),
+			XCID:               meta.CID,
+			XTenant:            meta.Tenant,
 		},
 		EventDate: p.now().UTC(),
 	}

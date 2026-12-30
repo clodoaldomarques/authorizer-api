@@ -2,47 +2,10 @@
   {
     "httpRequest": {
       "method": "POST",
-      "path": "/v1/pin-authentication",
-      "body": {
-        "type": "JSON",
-        "json": "{\"mti\":\"0100\",\"pan\":\"4000000000000002\"}",
-        "matchType": "ONLY_MATCHING_FIELDS"
-      }
-    },
-    "httpResponse": {
-      "statusCode": 200,
-      "headers": {
-        "Content-Type": "application/json"
-      },
-      "body": "{\"approved\":false}"
-    },
-    "times": {
-      "unlimited": true
-    }
-  },
-  {
-    "httpRequest": {
-      "method": "POST",
-      "path": "/v1/pin-authentication"
-    },
-    "httpResponse": {
-      "statusCode": 200,
-      "headers": {
-        "Content-Type": "application/json"
-      },
-      "body": "{\"approved\":true}"
-    },
-    "times": {
-      "unlimited": true
-    }
-  },
-  {
-    "httpRequest": {
-      "method": "POST",
       "path": "/v1/fraud-evaluations",
       "body": {
         "type": "JSON",
-        "json": "{\"mti\":\"0100\",\"pan\":\"4000000000000003\"}",
+        "json": "{\"id\":\"fraud-denied\"}",
         "matchType": "ONLY_MATCHING_FIELDS"
       }
     },
@@ -68,43 +31,6 @@
         "Content-Type": "application/json"
       },
       "body": "{\"approved\":true}"
-    },
-    "times": {
-      "unlimited": true
-    }
-  },
-  {
-    "httpRequest": {
-      "method": "POST",
-      "path": "/v1/cards/lookup",
-      "body": {
-        "type": "JSON",
-        "json": "{\"pan\":\"4000000000000004\"}",
-        "matchType": "ONLY_MATCHING_FIELDS"
-      }
-    },
-    "httpResponse": {
-      "statusCode": 404,
-      "headers": {
-        "Content-Type": "application/json"
-      },
-      "body": "{\"error\":\"card not found\"}"
-    },
-    "times": {
-      "unlimited": true
-    }
-  },
-  {
-    "httpRequest": {
-      "method": "POST",
-      "path": "/v1/cards/lookup"
-    },
-    "httpResponse": {
-      "statusCode": 200,
-      "headers": {
-        "Content-Type": "application/json"
-      },
-      "body": "{\"account_id\":\"00000000-0000-4000-8000-000000000001\"}"
     },
     "times": {
       "unlimited": true
@@ -146,7 +72,7 @@
       "headers": {
         "Content-Type": "application/json"
       },
-      "body": "{\"account_id\":\"00000000-0000-4000-8000-000000000001\",\"balances\":{\"available\":\"87.66\",\"savings\":\"0.00\",\"blocked\":\"12.34\"}}"
+      "body": "{\"account_id\":\"1234\",\"balances\":{\"available\":\"87.66\",\"savings\":\"0.00\",\"blocked\":\"12.34\"}}"
     },
     "times": {
       "unlimited": true

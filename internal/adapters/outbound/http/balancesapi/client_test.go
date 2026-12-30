@@ -19,9 +19,9 @@ var (
 	sampleReq  = ports.BalanceBlockRequest{
 		CorrelationID:  "0f4d2b1a-6c3e-4d5f-8a9b-0c1d2e3f4a5b",
 		ProcessingCode: "003000",
-		AccountID:      "00000000-0000-4000-8000-000000000001",
+		AccountID:      "1234",
 		OrgID:          "TN-12345678",
-		Amount:         "12.34",
+		Amount:         "10.50",
 	}
 )
 
@@ -50,7 +50,7 @@ func TestBlock(t *testing.T) {
 		assert.Equal(t, "TN-12345678", r.Header.Get("x-tenant"))
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"account_id":"00000000-0000-4000-8000-000000000001","balances":{}}`))
+		_, _ = w.Write([]byte(`{"account_id":"1234","balances":{}}`))
 	}))
 	defer srv.Close()
 
@@ -62,11 +62,11 @@ func TestBlock(t *testing.T) {
 	assert.Equal(t, entryBody{
 		CorrelationID:  "0f4d2b1a-6c3e-4d5f-8a9b-0c1d2e3f4a5b",
 		ProcessingCode: "003000",
-		AccountID:      "00000000-0000-4000-8000-000000000001",
+		AccountID:      "1234",
 		OrgID:          "TN-12345678",
 		Impacts: []impactBody{
-			{Balance: "available", Operation: "DEBIT", Amount: "12.34", Rules: []string{"consider_available_balance"}},
-			{Balance: "blocked", Operation: "CREDIT", Amount: "12.34", Rules: []string{}},
+			{Balance: "available", Operation: "DEBIT", Amount: "10.50", Rules: []string{"consider_available_balance"}},
+			{Balance: "blocked", Operation: "CREDIT", Amount: "10.50", Rules: []string{}},
 		},
 	}, got)
 }

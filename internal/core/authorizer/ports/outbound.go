@@ -20,19 +20,10 @@ type RequestMetadata struct {
 	Tenant string
 }
 
-// PinAuthenticator validates the PIN block at the authentication service.
-type PinAuthenticator interface {
-	AuthenticatePIN(ctx context.Context, auth domain.Authorization, meta RequestMetadata) (bool, error)
-}
-
-// FraudEvaluator evaluates transaction risk at the antifraud service.
+// FraudEvaluator evaluates transaction risk at the antifraud service, sending
+// the complete Pismo request envelope.
 type FraudEvaluator interface {
-	EvaluateFraud(ctx context.Context, auth domain.Authorization, meta RequestMetadata) (bool, error)
-}
-
-// CardAccountLookup resolves the card PAN to an account UUID at card-api.
-type CardAccountLookup interface {
-	LookupAccountID(ctx context.Context, pan string, meta RequestMetadata) (string, error)
+	EvaluateFraud(ctx context.Context, req domain.PismoRequest, meta RequestMetadata) (bool, error)
 }
 
 // BalanceBlockRequest carries the data needed to block the transaction amount
@@ -57,7 +48,7 @@ type Transaction interface {
 }
 
 // AuthorizationRepository provides duplicate detection and transactional
-// persistence of approved authorizations.
+// persistence of authorization decisions.
 type AuthorizationRepository interface {
 	ExistsByAuthorizationID(ctx context.Context, authorizationID string) (bool, error)
 	RunInTransaction(ctx context.Context, fn func(tx Transaction) error) error

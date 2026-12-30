@@ -1,17 +1,19 @@
 # authorizer-api
 
-> Serviço de autorização de transações de cartão
+> Serviço de autorização de transações de cartão (webhook Zero Balance Pismo)
 
 ## Visão geral
 
 authorizer-api é um serviço HTTP em Go que expõe a API de authorizer. A estrutura segue arquitetura hexagonal com `cmd/main.go` como raiz de composição, configuração por ambiente, health checks, observabilidade via `core-sdk` e specs em `docs/specs/`.
 
+O endpoint `POST /v1/authorizations` implementa o contrato do webhook **Zero Balance validations webhook** da Pismo: recebe o envelope `{id, entity, fields, card_metadata}` com os 65 campos documentados de `fields`, valida as regras `Y`/`N`/`C` e as variações conhecidas do sample, rejeita campos desconhecidos no envelope/`fields` e aceita chaves arbitrárias em `card_metadata`. O `id` Pismo é a chave única de duplicidade. O fluxo interno é **antifraude → balances-api → MySQL → SNS** (somente aprovações), sem PIN nem `card-api`.
+
 ## Arquitetura
 
-- `cmd/main.go` inicia o OpenTelemetry, carrega `config.New()`, abre o MySQL, monta repositório, clients HTTP, publisher/health SNS e o caso de uso, injeta o `ports.HealthChecker` composto (MySQL + SNS) no servidor Echo e faz o graceful shutdown (25s), fechando o DB.
-- `internal/core/authorizer` concentra domínio (validação dos 20 campos incluindo `mti` no formato `^0[0-9]{3}$`, cálculo do `authorization_id` UUIDv5 determinístico, derivação do `mti` de resposta, geração do `authorization_id_response`, valor em `shopspring/decimal`, máscara de PAN), portas e caso de uso `Authorize` (validação → cálculo do UUIDv5 e verificação de duplicidade → fluxo padrão único para todo MTI aceito, incluindo `0400` e `0100`/`200000`: PIN → antifraude → `card-api` → `balances-api` com bloqueio `available` DEBIT / `blocked` CREDIT → transação insert/SNS/commit → resposta com `mti` derivado), sem imports de adapters/infra.
-- `internal/adapters/inbound/http/server` registra middlewares de tracer/logger (sem body), telemetria, autenticação por `x-tenant` (`core-sdk/pkg/auth`, health isento), health checks e `POST /v1/authorizations`.
-- `internal/adapters/outbound` contém MySQL (repo transacional + health), clients HTTP (`pinauth`, `antifraud`, `cardapi`, `balancesapi` com helper `httpx` via `core-sdk/pkg/otel/httpclient`) e SNS (publisher próprio sem logar payload + health).
+- `cmd/main.go` inicia o OpenTelemetry, carrega `config.New()`, abre o MySQL, monta repositório, clients HTTP `antifraud`/`balancesapi`, publisher/health SNS e o caso de uso `application.NewAuthorizeUseCase(repo, fraud, balance, publisher)`, injeta o `ports.HealthChecker` composto (MySQL + SNS) no servidor Echo e faz o graceful shutdown (25s), fechando o DB.
+- `internal/core/authorizer` concentra domínio (envelope e 65 campos Pismo, validação `Y`/`N`/`C`, variações do sample, blocos condicionais de `card_metadata`, valores monetários em `shopspring/decimal`, decisões `00`, `05/03`, `51/02`, `94/03`), portas e caso de uso `Authorize` (validação → checagem de duplicidade pelo `id` Pismo → antifraude com envelope completo → `balances-api` → persistência e SNS somente em aprovação na mesma transação com commit após o SNS; recusas de antifraude/saldo persistidas sem SNS; `1062` → `94/03`; deadline total de 2s), sem imports de adapters/infra.
+- `internal/adapters/inbound/http/server` registra middlewares de tracer/logger (sem body), telemetria, autenticação por `x-tenant` (`core-sdk/pkg/auth`, health isento), health checks e `POST /v1/authorizations`; resolve/gera `x-cid` e devolve no header em todas as respostas, inclusive erros.
+- `internal/adapters/outbound` contém MySQL (repo transacional + health), clients HTTP (`antifraud`, `balancesapi` com helper `httpx` via `core-sdk/pkg/otel/httpclient`) e SNS (publisher próprio sem logar payload + health).
 - `config` lê variáveis de ambiente uma vez (`sync.Once`), expõe opções `With...`/accessors e usa `loc=UTC` na conexão MySQL.
 
 ## Layout do projeto
@@ -21,14 +23,14 @@ cmd/                  composition root e graceful shutdown
 config/               configuração por ambiente (singleton)
 docs/                 specs (Spec Kit) e convenção de diagramas
 internal/core/authorizer/
-  domain/             Authorization, validação, AuthorizationID UUIDv5, ResponseMTI, geração do ID de resposta, valor decimal, MaskPAN, erros
+  domain/             PismoRequest/PismoFields, validação Y/N/C, card_metadata condicional, decisões, decimal, erros
   application/        casos de uso (Authorize)
-  ports/              portas de entrada/saída (AuthorizeUseCase, integrações, repo, publisher, HealthChecker)
+  ports/              portas de entrada/saída (AuthorizeUseCase, FraudEvaluator, BalanceBlocker, repo, publisher, HealthChecker)
 internal/adapters/inbound/http/  servidor Echo, health checks e handler de autorização
 internal/adapters/outbound/
   mysql/              conexão, repositório transacional e health checker
   sns/                publisher authorization.approved e health checker do tópico
-  http/               clientes das integrações externas (httpx, pinauth, antifraud, cardapi, balancesapi)
+  http/               clientes das integrações externas (httpx, antifraud, balancesapi)
 scripts/              Dockerfile, arch-check, k8s, SQL, MockServer e infra local
 api/                  contrato OpenAPI
 .github/workflows/    CI e release
@@ -43,7 +45,7 @@ curl -i http://localhost:5001/health/live
 curl -i http://localhost:5001/health/ready
 ```
 
-Verificação: `go test ./...`, `go build ./...`, `go vet ./...`, `make arch-check`.
+Verificação: `go test ./...`, `go build ./...`, `go vet ./...`, `make arch-check`, `docker compose config >/dev/null`.
 
 ## Configuração
 
@@ -62,16 +64,14 @@ Configuração em `config/config.go` (singleton `sync.Once`) e `.env.example`:
 | `AWS_ACCESS_KEY_ID` | `""` | `test` | Access key (credencial de teste no LocalStack) (segredo — não versionar valor real) |
 | `AWS_SECRET_ACCESS_KEY` | `""` | `test` | Secret key (credencial de teste no LocalStack) (segredo — não versionar valor real) |
 | `SNS_TOPIC_ARN` | `""` | `arn:aws:sns:us-east-1:000000000000:authorizer-api-sns-topic` | ARN do tópico SNS |
-| `AUTH_SERVICE_URL` | `""` | `http://localhost:1080` | URL base do serviço de autenticação de PIN (MockServer local) |
 | `ANTIFRAUD_URL` | `""` | `http://localhost:1080` | URL base do serviço de antifraude (MockServer local) |
-| `CARD_API_URL` | `""` | `http://localhost:1080` | URL base do `card-api` (MockServer local) |
 | `BALANCES_API_URL` | `""` | `http://localhost:1080` | URL base do `balances-api` (MockServer local) |
-| `AUTH_SERVICE_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao serviço de PIN (duração Go) |
-| `ANTIFRAUD_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao serviço de antifraude (duração Go) |
-| `CARD_API_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao `card-api` (duração Go) |
-| `BALANCES_API_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao `balances-api` (duração Go) |
+| `ANTIFRAUD_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao antifraude (duração Go; subordinado ao deadline total de 2s) |
+| `BALANCES_API_TIMEOUT` | `500ms` | `500ms` | Timeout por chamada ao `balances-api` (duração Go; subordinado ao deadline total de 2s) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | `localhost:4317` | Endpoint OTLP (lido pelo `core-sdk`/OTel) |
 | `OTEL_SERVICE_NAME` | — | `authorizer-api` | Nome do serviço na telemetria |
+
+As variáveis legadas de PIN (`AUTH_SERVICE_URL`/`AUTH_SERVICE_TIMEOUT`) e `card-api` (`CARD_API_URL`/`CARD_API_TIMEOUT`) foram removidas. Não há variável nova obrigatória para `x-cid` (UUID gerado em runtime quando ausente).
 
 ## Uso
 
@@ -81,9 +81,21 @@ Servidor HTTP na porta `5001` (configurável por `APP_PORT`):
 |---|---|---|
 | GET | `/health/live` | Liveness (processo no ar) |
 | GET | `/health/ready` | Readiness (MySQL e SNS via `ports.HealthChecker`, timeout de 500ms) |
-| POST | `/v1/authorizations` | Autoriza uma transação; exige `x-tenant` (middleware de auth) e propaga `x-cid` |
+| POST | `/v1/authorizations` | Autoriza uma transação Pismo Zero Balance; exige `x-tenant` (middleware de auth) e propaga/devolve `x-cid` |
 
-O contrato completo de `POST /v1/authorizations` (20 campos, respostas `201`/`400`/`500`/`502`/`503`/`504`, headers e exemplos) está em `api/openapi.yaml`. O campo `mti` é obrigatório no formato `^0[0-9]{3}$`; todo MTI aceito, incluindo `0400` e `0100` com `processing_code=200000`, segue o fluxo padrão único de autorização (PIN → antifraude → `card-api` → bloqueio no `balances-api` com `available` DEBIT e `blocked` CREDIT). O `authorization_id` é um UUIDv5 determinístico (namespace `fb28686a-3a0a-54e7-99e6-4ae20c3bce32` + JSON compacto de 9 campos), persistido com índice único e enviado em `event_data.authorization_id` (evento com 26 campos, `event_data.mti` igual ao do request); ele não aparece no JSON de resposta HTTP. Toda resposta `201` (aprovação, recusas de negócio e duplicidade) inclui o `mti` de resposta derivado do request (`0100` → `0110`, `0200` → `0210`, `0400` → `0410`), `response_code` e, apenas na aprovação, `authorization_id_response`; erros retornam apenas `{"error":"..."}` sem `mti`. O deadline total da autorização é fixo em 2 segundos, e falhas técnicas não persistem autorização nem publicam evento. Os dumps de MockServer para as 4 integrações ficam em `scripts/docker/mockserver/expectations.json`, e o schema MySQL em `scripts/sql/init.sql` (sem ferramenta de migração: recrie o volume local antigo para aplicar `authorization_id` e o novo índice).
+O contrato completo de `POST /v1/authorizations` (envelope `{id, entity, fields, card_metadata}`, 65 campos de `fields`, regras `Y`/`N`/`C`, variações, respostas `200`/`400`/`401`/`500`/`502`/`503`/`504`, headers e exemplos) está em `api/openapi.yaml`.
+
+### Contrato e fluxo
+
+- **Requisição**: `POST /v1/authorizations` com `Content-Type: application/json`, corpo máximo de 1 MiB. Envelope `id` (string, chave única de duplicidade), `entity` (`transaction`), `fields` (65 campos Pismo) e `card_metadata` (objeto livre opcional). Campos desconhecidos no envelope/`fields` são rejeitados com `400`; chaves arbitrárias em `card_metadata` são aceitas, com validação dos blocos condicionais conhecidos (`account_owner_data`, `additional_service_result_data`, `additional_service_request_data`). O contrato legado de 20 campos é rejeitado com `400` (breaking change).
+- **Validação**: campos `Y` obrigatórios (`mti`, `card_id`, `account_id`, `amount_local`, `amount_settlement`, `transaction_timestamp`, `processing_code`, `currency`, `cardholder_postal_code`, `authorization_code`, `response_code`, `original_network_data`, `cardholder_street_number`, `cardholder_street_address`), `N`/`C` opcionais quando presentes; `processing_code` aceita `"00"` ou 6 dígitos; `entry_mode` é opcional; `transaction_timestamp` aceita `yyyy-MM-ddThh:mm:ss` ou `yyyy-MM-dd hh:mm:ss` sem TZ; `cardholder_postal_code`, `cardholder_street_number` e `network_score` aceitam string ou número; `original_network_data` é objeto obrigatório (pode ser `{}`).
+- **Fluxo**: validação → duplicidade por `id` Pismo (`authorization_id` na tabela `authorizations`) → antifraude `POST {ANTIFRAUD_URL}/v1/fraud-evaluations` com o envelope completo e headers `x-cid`/`x-tenant` (resposta `200 {"approved": bool}`) → se aprovado, `balances-api` `POST {BALANCES_API_URL}/v1/balances/accounts/entries` com `correlation_id` UUID, `processing_code` do payload, `account_id` inteiro Pismo convertido para string, `org_id=x-tenant`, impactos `available` DEBIT (`consider_available_balance`) e `blocked` CREDIT de `amount_settlement` em decimal com 2 casas → persistência → SNS somente em aprovações. Recusas de antifraude (`05/03`) e saldo insuficiente (`51/02`, quando `balances-api` retorna `400` `ERR0003` com `insuficient balance`) são persistidas sem SNS. Duplicidade (`94/03`) não cria novo registro nem publica evento. O deadline total é de 2 segundos.
+- **Persistência**: tabela `authorizations` com `id` PK, `authorization_id VARCHAR(255) NOT NULL` único (id Pismo), `entity`, colunas explícitas dos 65 campos Pismo (com `network_response_code` para `fields.response_code` e valores monetários `DECIMAL(18,2)`), colunas JSON (`card_metadata`, `original_network_data`, `validation_results`, `account_owner_data`, `additional_service_result_data`, `additional_service_request_data`), decisão (`is_approved`, `response_code`, `merchant_denial_code` nulo na aprovação) e `created_at DATETIME(3)` UTC. Aprovações inserem e publicam o evento SNS na mesma transação, com commit após o sucesso do SNS (falha do SNS faz rollback e retorna `503`). Não há ferramenta de migração: recrie o volume MySQL local (`docker compose down -v`) para aplicar o novo schema.
+- **Resposta HTTP 200**: apenas `is_approved`, `response_code` e `merchant_denial_code` (omitido na aprovação): aprovação `{"is_approved":true,"response_code":"00"}`; antifraude `{"is_approved":false,"response_code":"05","merchant_denial_code":"03"}`; saldo insuficiente `{"is_approved":false,"response_code":"51","merchant_denial_code":"02"}`; duplicidade `{"is_approved":false,"response_code":"94","merchant_denial_code":"03"}`. Não são retornados `mti`, `authorization_id`, `authorization_id_response` nem campos não essenciais. Erros retornam `400`/`504`/`503`/`502`/`500` com `{"error":"..."}` sem persistência nem evento.
+- **x-cid**: opcional na requisição; quando ausente, um UUID é gerado. O valor recebido/gerado é propagado ao antifraude, `balances-api` e evento, e sempre devolvido no header `x-cid` da resposta (inclusive erros).
+- **Evento SNS**: somente aprovações no tópico `SNS_TOPIC_ARN` (`authorization-api-sns-topic` no local), envelope `{event_id, event_type: "authorization.approved", event_data, event_date}`. `event_data` contém o envelope Pismo completo (`id`, `entity`, `fields`, `card_metadata`), `is_approved`, `response_code`, `merchant_denial_code` omitido quando vazio, `created_at` RFC3339 UTC, `x_cid` e `x_tenant`. O publisher não loga o payload.
+- **Dependência externa**: o `authorizer-api` envia `account_id` Pismo (inteiro stringificado); o `balances-api` precisa ser adaptado em outro repositório para aceitar esse identificador. Os dumps locais de MockServer para antifraude e `balances-api` ficam em `scripts/docker/mockserver/expectations.json`; o schema MySQL em `scripts/sql/init.sql`.
+- **Remoção**: PIN (`pinauth`) e `card-api` (`cardapi`) foram removidos do código, configuração, mocks e documentação.
 
 ## Documentação e SDD
 

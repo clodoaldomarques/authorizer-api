@@ -2,7 +2,7 @@
 
 Este diretório contém as especificações no formato do GitHub Spec Kit (`spec.md`, `plan.md`, `tasks.md`), além da constituição e do contexto de plataforma do projeto.
 
-> Projeto iniciado em 2026-12-26. Primeira funcionalidade especificada em 2026-12-27 e implementada em 2026-12-29 (revisão UUIDv5/MTI) pelo fluxo `sdd-refine` → `sdd-plan` → `sdd-implement`, com verificação verde.
+> Projeto iniciado em 2026-12-26. Primeira funcionalidade especificada em 2026-12-27 e implementada em 2026-12-29 (revisão UUIDv5/MTI) pelo fluxo `sdd-refine` → `sdd-plan` → `sdd-implement`, com verificação verde. Em 2026-12-30 a spec `001-autorizacao-de-transacao` foi revisada no lugar para o webhook Zero Balance da Pismo (`sdd-refine` → `sdd-plan`) e implementada/verificada pelo `sdd-implement` na mesma data (contrato Pismo, 65 campos, sem PIN/`card-api`).
 
 ## Estrutura
 
@@ -23,7 +23,7 @@ Este diretório contém as especificações no formato do GitHub Spec Kit (`spec
 
 | ID | Capacidade | Status |
 |---|---|---|
-| [`001-autorizacao-de-transacao`](001-autorizacao-de-transacao/spec.md) | Autorização de transação (`POST /v1/authorizations`) com `authorization_id` UUIDv5 determinístico, `mti` de resposta e fluxo padrão único para todo MTI aceito (incluindo `0400` e merchant return `0100`/`200000`, sem tratamento de reversão nesta API) | Implementada e verificada em 2026-12-29 (revisão UUIDv5/MTI; `go test ./...`, `go build ./...`, `go vet ./...` e `make arch-check` verdes) — tarefas `[x]` em `tasks.md` |
+| [`001-autorizacao-de-transacao`](001-autorizacao-de-transacao/spec.md) | Autorização de transação (`POST /v1/authorizations`) pelo webhook Zero Balance da Pismo: envelope `{id, entity, fields, card_metadata}` com 65 campos, validação `Y`/`N`/`C`, `id` Pismo como chave única/duplicidade, antifraude → `balances-api` → MySQL → SNS somente em aprovações, resposta HTTP `200` essencial e `x-cid` | Implementada e verificada em 2026-12-30 (revisão Zero Balance Pismo; `go test ./...`, `go build ./...`, `go vet ./...`, `gofmt -l .`, `make arch-check` e `docker compose config >/dev/null` verdes; tarefas `[x]`) |
 
 ## Princípios que atravessam as capacidades
 

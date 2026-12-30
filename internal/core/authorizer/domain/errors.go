@@ -9,7 +9,6 @@ var (
 	ErrValidation                = errors.New("validation error")
 	ErrDuplicate                 = errors.New("duplicate authorization")
 	ErrInsufficientBalance       = errors.New("insufficient balance")
-	ErrCardNotFound              = errors.New("card not found")
 	ErrDependencyTimeout         = errors.New("dependency timeout")
 	ErrDependencyUnavailable     = errors.New("dependency unavailable")
 	ErrInvalidDependencyResponse = errors.New("invalid dependency response")

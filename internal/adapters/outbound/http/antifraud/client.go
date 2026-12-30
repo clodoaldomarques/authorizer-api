@@ -23,48 +23,12 @@ func New(baseURL string, timeout time.Duration) *Client {
 	return &Client{http: httpx.New(baseURL, timeout)}
 }
 
-type fraudRequest struct {
-	MTI                      string `json:"mti"`
-	PAN                      string `json:"pan"`
-	ProcessingCode           string `json:"processing_code"`
-	TransactionAmount        int64  `json:"transaction_amount"`
-	CurrencyCode             string `json:"currency_code"`
-	MCC                      string `json:"mcc"`
-	MerchantID               string `json:"merchant_id"`
-	TerminalID               string `json:"terminal_id"`
-	CardAcceptorNameLocation string `json:"card_acceptor_name_location"`
-	RRN                      string `json:"rrn"`
-	STAN                     string `json:"stan"`
-	TransmissionDateTime     string `json:"transmission_date_time"`
-	LocalTimeDate            string `json:"local_time_date"`
-	POSEntryMode             string `json:"pos_entry_mode"`
-	POSConditionCode         string `json:"pos_condition_code"`
-	CardSequenceNumber       string `json:"card_sequence_number"`
-}
-
 type fraudResponse struct {
 	Approved *bool `json:"approved"`
 }
 
-func (c *Client) EvaluateFraud(ctx context.Context, auth domain.Authorization, meta ports.RequestMetadata) (bool, error) {
-	status, raw, err := c.http.PostJSON(ctx, path, meta.CID, meta.Tenant, fraudRequest{
-		MTI:                      auth.MTI,
-		PAN:                      auth.PAN,
-		ProcessingCode:           auth.ProcessingCode,
-		TransactionAmount:        auth.TransactionAmount,
-		CurrencyCode:             auth.CurrencyCode,
-		MCC:                      auth.MCC,
-		MerchantID:               auth.MerchantID,
-		TerminalID:               auth.TerminalID,
-		CardAcceptorNameLocation: auth.CardAcceptorNameLocation,
-		RRN:                      auth.RRN,
-		STAN:                     auth.STAN,
-		TransmissionDateTime:     auth.TransmissionDateTime,
-		LocalTimeDate:            auth.LocalTimeDate,
-		POSEntryMode:             auth.POSEntryMode,
-		POSConditionCode:         auth.POSConditionCode,
-		CardSequenceNumber:       auth.CardSequenceNumber,
-	})
+func (c *Client) EvaluateFraud(ctx context.Context, req domain.PismoRequest, meta ports.RequestMetadata) (bool, error) {
+	status, raw, err := c.http.PostJSON(ctx, path, meta.CID, meta.Tenant, req)
 	if err != nil {
 		return false, err
 	}

@@ -1,4 +1,4 @@
-# Refinamento: Autorização de Transação
+# Refinamento: Autorização de Transação — Webhook Zero Balance Pismo
 
 **ID**: 001
 
@@ -6,220 +6,281 @@
 
 **Data**: 2026-12-26
 
-**Última revisão**: 2026-12-29
+**Última revisão**: 2026-12-30
 
 **Repo**: `github.com/clodoaldomarques/authorizer-api` (`https://github.com/clodoaldomarques/authorizer-api`)
 
-**Status**: Implementação concluída em 2026-12-29 — revisão `authorization_id` UUIDv5, `mti` de resposta e remoção da reversão `0400` implementada e verificada; plano mantido em `docs/plan/` até confirmação do usuário
+**Status**: Implementação concluída em 2026-12-30 — webhook Zero Balance Pismo implementado e verificado (`go test ./...`, `go build ./...`, `go vet ./...`, `gofmt -l .`, `make arch-check` e `docker compose config >/dev/null` verdes); plano mantido em `docs/plan/` conforme solicitação do usuário
 
-**Entrada**: `docs/stories/001-autorizacao-de-transacao.md` — "Como bandeira, quero enviar uma requisição completa de autorização de transação em JSON para que o sistema valide os campos, autentique o PIN, avalie o risco antifraude, bloqueie o valor no saldo e registre e responda a autorização."
+**Entrada**: História original preservada: `docs/stories/001-autorizacao-de-transacao.md` — "Como bandeira, quero enviar uma requisição completa de autorização de transação em JSON para que o sistema valide os campos, autentique o PIN, avalie o risco antifraude, bloqueie o valor no saldo e registre e responda a autorização." Revisão 2026-12-30 (preservada literalmente): "Poderia analisar a sessão webhook zero balance nessa documentação, e ajustar o sistema com todos os campos de request e response? https://developers.pismo.io/pismo-docs/docs/client-webhooks-for-card-transaction-authorization" — sample básico informado: `{"id":"1111","entity":"transaction","fields":{"mti":"0100","card_id":1234,"account_id":1234,"amount_transaction":10,"amount_local":10,"amount_settlement":10,"processing_code":"00","currency":"986","authorization_code":"ABCD12","response_code":"00","retrieval_reference_number":"5600001085571","nsu":"15469","original_network_data":{}}}`.
 
 ## História de Usuário
 
-Como bandeira, quero enviar uma requisição completa de autorização de transação em JSON para que o sistema valide os campos, autentique o PIN, avalie o risco antifraude, bloqueie o valor no saldo e registre e responda a autorização.
+Como cliente/emissor Zero Balance integrado à Pismo, quero receber o webhook de validação antifraude da autorização com todos os campos do payload Pismo e responder com os campos essenciais de decisão, para que o `authorizer-api` avalie o risco, bloqueie o valor no `balances-api`, persista a decisão e publique eventos apenas das aprovações.
 
 ## Objetivo e Valor
 
-Receber a requisição de autorização da bandeira, validar os dados (incluindo `mti` no formato `^0[0-9]{3}$`), calcular o `authorization_id` UUIDv5 determinístico a partir dos 9 campos definidos para detectar duplicidade, autenticar o PIN, avaliar o risco antifraude, bloquear o valor no `balances-api`, persistir a autorização aprovada, publicar o evento de autorização e responder `201` à bandeira com o `mti` de resposta derivado do request.
+Substituir o contrato atual de `POST /v1/authorizations` pelo contrato do webhook **Zero balance validations webhook** da Pismo, aceitando o envelope `{id, entity, fields, card_metadata}` com todos os campos de request documentados, mantendo o `balances-api` e o antifraude no fluxo interno (sem autenticação de PIN e sem `card-api`), persistindo todas as decisões de negócio na tabela `authorizations` e publicando no SNS somente as aprovações com todos os dados de request, os três campos essenciais de resposta e os metadados de correlação/tenant.
 
-Resultado esperado: uma autorização aprovada é gravada na base com `authorization_id` UUIDv5, gera um evento no tópico SNS configurado contendo `authorization_id` e `mti` do request e retorna `201` com `mti` de resposta (ex.: `0100` → `0110`), `authorization_id_response` e `response_code` `00`. Recusas de negócio retornam `201` com `mti` de resposta e `response_code` sem `authorization_id_response`. Não foi definida métrica quantitativa de sucesso nesta história.
+Resultado esperado: uma requisição Pismo válida é avaliada por antifraude e, se aprovada, tem o valor de liquidação bloqueado no `balances-api`, é persistida e publicada no tópico SNS `authorizer-api-sns-topic`, respondendo HTTP `200` com `{is_approved:true, response_code:"00"}`. Recusas de negócio (`05/03` antifraude, `51/02` saldo e `94/03` duplicidade) respondem HTTP `200` com `is_approved:false` e são persistidas (exceto duplicidade, que não gera novo registro nem evento). Validações inválidas retornam HTTP `400` e falhas técnicas retornam HTTP `5xx`, sem persistência nem evento. Não foi definida métrica quantitativa de sucesso nesta história.
 
 ## Contexto Atual
 
-- **Specs relacionadas**: Nenhuma
-- **Documentos de referência**: `docs/specs/constitution.md`, `docs/specs/platform.md`, `AGENTS.md`, `README.md`, `docs/stories/001-autorizacao-de-transacao.md`
-- **Estado atual relevante**: o endpoint `POST /v1/authorizations` está implementado na branch `001-autorizacao-de-transacao` (spec 001, incluindo a revisão MTI anterior). O domínio usa a struct `DuplicateKey` `{RRN, STAN, TerminalID, MerchantID, MTI}`; a tabela `authorizations` tem `UNIQUE KEY uq_authorizations_duplicate (rrn, stan, terminal_id, merchant_id, mti)`; o caso de uso tem branch de reversão `mti=0400` com busca da original `0100` e estorno no `balances-api`; a resposta HTTP retorna apenas `authorization_id_response` e `response_code`; o evento SNS contém 25 campos em `event_data`, incluindo `mti` do request. O `config` já lê MySQL (`MYSQL_*`), SNS (`SNS_TOPIC_ARN`) e AWS (`AWS_*`). Esta revisão substitui a chave de duplicidade por `authorization_id` UUIDv5, adiciona `mti` à resposta HTTP e remove a reversão do `authorizer-api`.
+- **Specs relacionadas**: `001-autorizacao-de-transacao` (esta spec, revisada no lugar; não é criada uma nova spec `002`).
+- **Documentos de referência**: `docs/specs/constitution.md`, `docs/specs/platform.md`, `AGENTS.md`, `README.md`, `docs/stories/001-autorizacao-de-transacao.md`, documentação Pismo `https://developers.pismo.io/pismo-docs/docs/client-webhooks-for-card-transaction-authorization` (seção **Zero balance validations webhook**).
+- **Estado atual relevante**: o `POST /v1/authorizations` está implementado na branch `001-autorizacao-de-transacao` com o contrato legado de 20 campos, PIN, antifraude, `card-api`, `balances-api`, `authorization_id` UUIDv5, resposta HTTP `201` com `mti` e `authorization_id_response`, persistência apenas de aprovadas e evento SNS com 26 campos. Esta revisão substitui esse contrato (breaking change): mantém a rota `POST /v1/authorizations`, altera request/response, remove PIN e `card-api`, usa o `id` do envelope Pismo como chave única, persiste todas as decisões de negócio, publica apenas aprovações e atualiza schema, OpenAPI, mocks, documentação, testes e infraestrutura. O `balances-api` atual exige `account_id` UUID; ele precisará ser adaptado em outro repositório para aceitar o `account_id` inteiro da Pismo como string.
 
 ## Escopo
 
 ### Incluído
 
-- Endpoint `POST /v1/authorizations` para receber a requisição JSON da bandeira com os 20 campos de autorização, incluindo `mti` validado como `^0[0-9]{3}$` (4 dígitos começando por `0`).
-- Validação de presença e formatos/tamanhos dos 20 campos conforme a história e a revisão MTI/UUIDv5.
-- Geração do `authorization_id` UUIDv5 determinístico (namespace fixo + JSON canônico de 9 campos: `mti`, `processing_code`, `transaction_amount`, `transmission_date_time`, `stan`, `card_sequence_number`, `terminal_id`, `merchant_id`, `rrn`), persistido em `authorizations.authorization_id` com índice `UNIQUE`.
-- Verificação de duplicidade pela existência prévia do `authorization_id` UUIDv5 antes das integrações; conflito no insert (MySQL `1062`) também resulta em `201`/`94`.
-- Chamada sequencial aos serviços externos: autenticação do PIN, antifraude, `card-api` e `balances-api` (bloqueio) para todo MTI aceito (incluindo `0100`, `0400` e merchant return `0100`/`200000`), tratado de forma independente e sem branch de reversão.
-- Mapeamento de recusas de negócio (`55`, `05`, `51`, `94`) e de falhas técnicas (`502`, `503`, `504`, falha interna `500`).
-- Persistência da autorização aprovada em MySQL na tabela `authorizations` (20 campos, `authorization_id`, `authorization_id_response`, `response_code`, `created_at`).
-- Publicação de evento de autorização no tópico SNS configurado com `authorization_id` e `mti` do request em `event_data`.
-- Resposta `201` à bandeira com `mti` de resposta derivado do request (`0` → `1` na posição de função; ex.: `0100` → `0110`), `authorization_id_response` (apenas na aprovação) e `response_code`, inclusive nas recusas de negócio e duplicidade.
-- Remoção do `DuplicateKey`/unique key composta e de todo o fluxo de reversão `0400` do `authorizer-api` (busca de original, `IsReversal`/`OriginalKey`, `BalanceBlockRequest.Reversal`, impactos de estorno no `balances-api` e documentação/testes correspondentes).
-- Propagação de `x-cid` e `x-tenant`, timeouts configuráveis subordinados ao deadline total de 2 segundos, resposta `504` em caso de timeout e mascaramento de PAN em logs.
+- Substituir o contrato de `POST /v1/authorizations` pelo envelope Pismo `{id, entity, fields, card_metadata}` com todos os campos de request do webhook Zero Balance.
+- Validação do envelope e de `fields` seguindo a coluna `Req` da documentação (`Y` obrigatório, `N` opcional, `C` condicional), rejeitando campos desconhecidos e aceitando variações equivalentes entre tabela/descrição/sample nos casos contraditórios.
+- `card_metadata` no nível raiz conforme o sample, aceitando objeto JSON livre e os campos condicionais conhecidos (`account_owner_data`, `additional_service_result_data`, `additional_service_request_data`).
+- Uso do campo `id` da Pismo como `authorization_id` único da autorização; verificação de duplicidade antes das integrações e conflito de insert (MySQL `1062`) resultando em `200` com `is_approved:false`, `response_code:"94"`, `merchant_denial_code:"03"`.
+- Remoção do serviço de autenticação de PIN e do `card-api` do fluxo, do domínio, dos adapters, da configuração e dos mocks.
+- Antifraude recebendo todos os dados da request Pismo (envelope completo) e respondendo `{approved: bool}`; `balances-api` recebendo `account_id` stringificado, `processing_code` do payload e bloqueio do valor `amount_settlement` convertido para decimal com 2 casas.
+- Persistência de todas as decisões de negócio (aprovadas e recusas de antifraude/saldo) na tabela `authorizations`, com colunas explícitas para campos escalares e JSON para objetos/listas, incluindo os três campos essenciais de resposta (`is_approved`, `response_code`, `merchant_denial_code`) e `created_at`.
+- Publicação no SNS somente das aprovações, com `event_type` `authorization.approved`, `event_data` contendo todos os campos de request Pismo, os três campos essenciais de resposta, `created_at`, `x_cid` e `x_tenant`.
+- Resposta HTTP `200` para aprovação e recusas de negócio com `is_approved`, `response_code` e `merchant_denial_code` (omitido na aprovação); HTTP `400` para validação e `502`/`503`/`504`/`500` para falhas técnicas, mantendo o corpo `{"error":"..."}`.
+- Geração de `x-cid` UUID quando ausente, propagação e devolução em header de resposta; manutenção de `x-tenant`/autenticação da plataforma, deadline total de 2 segundos, timeouts por chamada e logs sem body e sem dados sensíveis.
+- Atualização de `docs/specs/001-autorizacao-de-transacao/{spec.md,plan.md,tasks.md}`, `docs/specs/README.md`, `docs/specs/platform.md`, `api/openapi.yaml`, `scripts/sql/init.sql`, `scripts/k8s/` (ConfigMap de schema, se existir), `scripts/docker/mockserver/expectations.json`, `.env.example`, `docker-compose.yaml`, `README.md`, `AGENTS.md` e testes.
 
 ### Fora do escopo
 
-- Processamento do clearing (a movimentação definitiva do valor bloqueado ocorre no clearing, fora desta história).
-- Reversão `0400` (localização da autorização original, estorno no `balances-api` e conciliação): não é mais tratada pelo `authorizer-api`; será tratada futuramente por um worker consumidor do evento de autorização (fora do escopo desta API).
-- Tratamento diferenciado de merchant return (`0100`/`200000`): segue o fluxo padrão único de autorização.
-- Captura, estorno, cancelamento e consulta de autorizações.
-- Idempotência com reaproveitamento da autorização existente (duplicatas pelo `authorization_id` UUIDv5 são rejeitadas com `response_code` `94`).
-- Interface visual/UI e cadastro de lojistas, terminais ou cartões.
-- Integração real com o emissor; o `authorization_id_response` é gerado pelo próprio `authorizer-api` (`[A-Z0-9]{6}`, `crypto/rand`) e difere do `authorization_id` UUIDv5 técnico.
+- Autenticação de PIN e `card-api` (removidos do fluxo).
+- Implementação/ajuste real do `balances-api` neste repositório: a adaptação para aceitar `account_id` inteiro da Pismo é dependência externa em outro repo.
+- Serviço real de antifraude: ele é fictício/ainda não existe no portfólio; o contrato desta revisão envia todos os dados da request e mantém a resposta `{approved: bool}`, com mocks nos testes.
+- Processamento do clearing, captura, estorno, reversão, cancelamento e consulta de autorizações.
+- Idempotência com reaproveitamento da decisão anterior: qualquer `id` já processado é tratado como duplicidade (`94/03`), sem retornar a decisão anterior nem reprocessar.
+- Campos de resposta não essenciais da documentação Pismo (`limit_amount`, `available_credit_limit`, `account_owner_data`, `address`, `additional_service_result_data`, `match_address`, `match_postal_code`, `no_address_data`, `partial_approval_info`): não são produzidos nesta revisão.
+- Interface visual/UI, cadastro de lojistas, terminais ou cartões.
+- Migração de dados legados: a revisão é breaking change; o schema de `authorizations` é substituído no `init.sql` e volumes locais antigos precisam ser recriados.
+- Publicação de evento para recusas de negócio (elas são persistidas, mas não publicadas no SNS).
 
 ## Atores e Sistemas
 
 | Nome | Tipo | Papel |
 |---|---|---|
-| Bandeira | Ator externo | Envia a requisição de autorização em JSON e recebe a resposta HTTP. |
-| authorizer-api | Serviço (este repositório) | Valida os campos, verifica duplicidade, orquestra as integrações, persiste a autorização, publica o evento e responde à bandeira. |
-| Serviço de autenticação | Sistema externo | Valida o PIN Block enviado pelo `authorizer-api`. |
-| Serviço de antifraude | Sistema externo | Avalia o risco da transação. |
-| balances-api | Sistema externo | Bloqueia o valor da autorização; a movimentação definitiva ocorre no clearing. |
-| MySQL | Banco de dados | Armazena as autorizações aprovadas na tabela `authorizations`. |
-| Tópico SNS de autorização | Mensageria | Recebe o evento de autorização publicado pelo `authorizer-api`. |
+| Pismo | Ator/sistema externo | Envia o webhook Zero Balance em `POST /v1/authorizations` com o envelope de request e recebe a resposta HTTP. |
+| authorizer-api | Serviço (este repositório) | Valida o payload Pismo, verifica duplicidade, orquestra antifraude e `balances-api`, persiste decisões, publica aprovações no SNS e responde ao webhook. |
+| Serviço de antifraude | Sistema externo (fictício) | Recebe todos os dados da request Pismo e responde `{approved: bool}`; ainda não existe em produção, será mockado nos testes. |
+| balances-api | Sistema externo | Bloqueia o valor de liquidação no saldo da conta; precisa ser adaptado em outro repositório para aceitar o `account_id` da Pismo. |
+| MySQL | Banco de dados | Armazena todas as decisões de negócio na tabela `authorizations`. |
+| Tópico SNS de autorização | Mensageria | Recebe o evento `authorization.approved` apenas das aprovações. |
+| Gateway/Kong e `core-sdk` auth | Infraestrutura | Mantém autenticação da plataforma e injeção de `x-tenant`; a rota continua atrás do middleware de auth. |
 
 ## Fluxos e Comportamentos
 
 ### Fluxo principal
 
-1. A bandeira envia `POST /v1/authorizations` com o JSON em `snake_case` contendo os 20 campos de entrada (incluindo `mti` no formato `^0[0-9]{3}$`); a requisição tem o limite total de 2 segundos para ser concluída.
-2. O sistema valida presença, formatos e tamanhos dos campos; se inválido, responde `400` sem chamar serviços, sem gravar e sem publicar evento.
-3. O sistema calcula o `authorization_id` UUIDv5 a partir dos 9 campos definidos (namespace fixo + JSON canônico) e verifica se já existe autorização com esse `authorization_id`; se duplicada, responde `201` com `mti` de resposta derivado, `response_code` `94` e sem `authorization_id_response`, sem chamar os serviços, sem gravar e sem publicar evento.
-4. O sistema envia o PIN Block ao serviço de autenticação (com `mti` no payload); se o PIN for recusado, responde `201` com `mti` de resposta derivado, `response_code` `55` e sem `authorization_id_response`, sem gravar e sem publicar evento.
-5. O sistema envia a requisição ao serviço de antifraude (com `mti` no payload); se o risco for recusado, responde `201` com `mti` de resposta derivado, `response_code` `05` e sem `authorization_id_response`, sem gravar e sem publicar evento.
-6. O sistema consulta o `account_id` no `card-api`; se o cartão não for encontrado (`404`), responde `201` com `mti` de resposta derivado, `response_code` `05` e sem `authorization_id_response`, sem gravar e sem publicar evento.
-7. O sistema solicita ao `balances-api` o bloqueio do valor da autorização (`available` DEBIT com `consider_available_balance` e `blocked` CREDIT); se o saldo for insuficiente, responde `201` com `mti` de resposta derivado, `response_code` `51` e sem `authorization_id_response`, sem gravar e sem publicar evento. O valor bloqueado só é movimentado em definitivo quando o clearing for processado (fora do escopo).
-8. Após todas as validações aprovadas, o sistema gera `authorization_id_response` (`[A-Z0-9]{6}`), grava a autorização na tabela `authorizations` (incluindo `authorization_id`, os 20 campos, `response_code` `00` e `created_at` UTC), publica o evento no tópico SNS configurado (contendo `authorization_id` e `mti` do request em `event_data`, `event_type` `authorization.approved`) e responde `201` à bandeira com `mti` de resposta derivado, `authorization_id_response` e `response_code` `00`, tudo dentro do limite total de 2 segundos.
+1. A Pismo envia `POST /v1/authorizations` com `Content-Type: application/json` e o envelope `{id, entity, fields, card_metadata}`; o `authorizer-api` lê `x-cid` (ou gera um UUID quando ausente, devolvendo-o no header da resposta), resolve `x-tenant` pela autenticação da plataforma e aplica o deadline total de 2 segundos.
+2. O sistema valida o envelope e os campos de `fields` conforme a documentação Pismo (`Y` obrigatório, `N` opcional, `C` condicional), rejeitando campos desconhecidos no envelope/`fields` e aceitando as variações equivalentes do sample; se inválido, responde HTTP `400` com `{"error":"validation failed: <campo>"}` ou `{"error":"invalid payload"}`, sem chamar integrações, sem persistir e sem publicar evento.
+3. O sistema usa o `id` do envelope Pismo como `authorization_id` e verifica se já existe decisão persistida com esse identificador; se existir, responde HTTP `200` com `{is_approved:false, response_code:"94", merchant_denial_code:"03"}`, sem chamar integrações, sem novo registro e sem evento.
+4. O sistema envia todos os dados da request Pismo ao antifraude (`POST {ANTIFRAUD_URL}/v1/fraud-evaluations`) com `x-cid` e `x-tenant`; se houver falha técnica, responde `504`/`503`/`502`/`500` sem persistir e sem publicar evento. Se o antifraude recusar, o sistema persiste a decisão de negócio (`is_approved=false`, `response_code="05"`, `merchant_denial_code="03"`) na tabela `authorizations`, sem publicar SNS, e responde HTTP `200` com esses três campos.
+5. Se o antifraude aprovar, o sistema chama `balances-api` (`POST {BALANCES_API_URL}/v1/balances/accounts/entries`) com `account_id` = `fields.account_id` convertido para string, `org_id` = `x-tenant`, `processing_code` = `fields.processing_code`, `correlation_id` UUID gerado e o bloqueio de `amount_settlement` convertido para decimal com 2 casas (`available` DEBIT com `consider_available_balance` e `blocked` CREDIT). Se o `balances-api` indicar saldo insuficiente, o sistema persiste a decisão (`is_approved=false`, `response_code="51"`, `merchant_denial_code="02"`), sem SNS, e responde HTTP `200`; falhas técnicas respondem `5xx` sem persistir e sem evento.
+6. Se o `balances-api` confirmar o bloqueio, o sistema persiste a aprovação (`is_approved=true`, `response_code="00"`, `merchant_denial_code` nulo/omitido) e publica o evento `authorization.approved` no SNS dentro da mesma transação, fazendo commit somente após o sucesso do SNS; em seguida responde HTTP `200` com `{is_approved:true, response_code:"00"}`.
+7. O evento SNS publicado contém `event_id`, `event_type: "authorization.approved"`, `event_date` e `event_data` com todos os campos de request Pismo (envelope `id`, `entity`, `fields`, `card_metadata`), os três campos essenciais de resposta, `created_at`, `x_cid` e `x_tenant`; o payload não é logado.
+8. O fluxo inteiro (validação, antifraude, `balances-api`, persistência, publicação e resposta) deve caber no deadline total de 2 segundos; cada chamada externa mantém timeout configurável subordinado a esse deadline.
 
 ### Fluxos alternativos
 
-- Quando o PIN for inválido, a resposta é `201` com `mti` de resposta derivado, `response_code` `55`, sem `authorization_id_response`, e o fluxo para sem persistência nem evento.
-- Quando o antifraude recusar, a resposta é `201` com `mti` de resposta derivado, `response_code` `05`, sem `authorization_id_response`, e o fluxo para sem persistência nem evento.
-- Quando o `card-api` retornar cartão não encontrado (`404`), a resposta é `201` com `mti` de resposta derivado, `response_code` `05`, sem `authorization_id_response`, e o fluxo para sem persistência nem evento.
-- Quando o `balances-api` indicar saldo insuficiente, a resposta é `201` com `mti` de resposta derivado, `response_code` `51`, sem `authorization_id_response`, e o fluxo para sem persistência nem evento.
-- Quando já existir autorização com o mesmo `authorization_id` UUIDv5 calculado, a resposta é `201` com `mti` de resposta derivado, `response_code` `94` e sem `authorization_id_response`, sem persistência nem evento e sem chamar integrações.
-- Quando um serviço externo falhar tecnicamente, o fluxo para sem persistência nem evento e responde `504` (timeout), `503` (indisponível) ou `502` (resposta inválida), mantendo o corpo de erro padronizado sem `mti`.
-- Quando o limite total de 2 segundos da requisição for excedido, o processamento é interrompido/cancelado sem gravar autorização nem publicar evento, o `authorizer-api` responde HTTP `504` à bandeira e a bandeira responde ao cliente por conta própria.
-- Todo MTI aceito (`^0[0-9]{3}$`), incluindo `0100`, `0400` e merchant return `0100`/`200000`, segue o fluxo principal de autorização de forma independente; não há branch de reversão.
+- Quando o `id` Pismo já existir em qualquer decisão persistida (aprovada ou recusada), a resposta é HTTP `200` com `is_approved:false`, `response_code:"94"`, `merchant_denial_code:"03"`, sem integrações, sem novo registro e sem SNS.
+- Quando o antifraude recusar, a resposta é HTTP `200` com `{is_approved:false, response_code:"05", merchant_denial_code:"03"}`; a decisão é persistida e não há evento SNS.
+- Quando o `balances-api` indicar saldo insuficiente (`ERR0003` com `insuficient balance`), a resposta é HTTP `200` com `{is_approved:false, response_code:"51", merchant_denial_code:"02"}`; a decisão é persistida e não há evento SNS.
+- Quando o payload for inválido (JSON malformado, campo `Y` ausente, campo desconhecido no envelope/`fields`, tipo/condição inválida etc.), a resposta é HTTP `400` com `{"error":"invalid payload"}` ou `{"error":"validation failed: <campo>"}`, sem persistência, sem integrações e sem evento.
+- Quando um serviço externo falhar tecnicamente, o fluxo para sem persistir decisão e sem publicar evento, respondendo HTTP `504` (timeout), `503` (indisponível), `502` (resposta inválida) ou `500` (falha interna), com o corpo `{"error":"..."}`.
+- Quando o deadline total de 2 segundos for excedido, o processamento é interrompido/cancelado sem gravar decisão nem publicar evento, o `authorizer-api` responde HTTP `504` à Pismo e a Pismo responde ao cliente por conta própria.
+- Eventuais campos `N`/`C` ausentes ou presentes em `card_metadata` são persistidos quando enviados; `card_metadata` aceita chaves arbitrárias e os blocos condicionais conhecidos.
 
 ### Erros e exceções
 
 | Situação | Comportamento esperado | Status/código (se houver) |
 |---|---|---|
-| Campo ausente ou formato/tamanho inválido (incluindo `mti` fora de `^0[0-9]{3}$`) | Não chamar serviços, não gravar, não publicar evento | HTTP `400` (`validation failed: <field>`) |
-| PIN inválido | Não gravar, não publicar evento | HTTP `201`, `mti` de resposta derivado, `response_code` `55` |
-| Recusa do antifraude | Não gravar, não publicar evento | HTTP `201`, `mti` de resposta derivado, `response_code` `05` |
-| Cartão não encontrado no `card-api` | Não gravar, não publicar evento | HTTP `201`, `mti` de resposta derivado, `response_code` `05` |
-| Saldo insuficiente no `balances-api` | Não gravar, não publicar evento | HTTP `201`, `mti` de resposta derivado, `response_code` `51` |
-| Requisição duplicada (`authorization_id` UUIDv5 já existente) | Não chamar serviços, não gravar, não publicar evento | HTTP `201`, `mti` de resposta derivado, `response_code` `94` |
-| Timeout em serviço externo | Não gravar, não publicar evento | HTTP `504` |
-| Limite total de 2 segundos da requisição excedido | Interromper/cancelar o processamento; não gravar, não publicar evento; a bandeira responde ao cliente por conta própria | HTTP `504` |
-| Serviço externo indisponível | Não gravar, não publicar evento | HTTP `503` |
-| Resposta inválida de serviço externo | Não gravar, não publicar evento | HTTP `502` |
-| Falha interna não mapeada | Não gravar, não publicar evento | HTTP `500` |
+| JSON inválido, campo `Y` ausente, campo desconhecido no envelope/`fields` ou tipo/condição inválida | Não chamar integrações, não persistir e não publicar evento | HTTP `400` (`{"error":"invalid payload"}` ou `{"error":"validation failed: <campo>"}`) |
+| Recusa do antifraude | Persistir decisão de negócio; não publicar SNS | HTTP `200`, `is_approved:false`, `response_code:"05"`, `merchant_denial_code:"03"` |
+| Saldo insuficiente no `balances-api` | Persistir decisão de negócio; não publicar SNS | HTTP `200`, `is_approved:false`, `response_code:"51"`, `merchant_denial_code:"02"` |
+| Requisição duplicada (`id` Pismo já existente em qualquer decisão) | Não chamar integrações, não inserir novo registro e não publicar evento | HTTP `200`, `is_approved:false`, `response_code:"94"`, `merchant_denial_code:"03"` |
+| Timeout em serviço externo | Não persistir e não publicar evento | HTTP `504` (`{"error":"dependency timeout"}`) |
+| Limite total de 2 segundos excedido | Interromper/cancelar o processamento; não persistir e não publicar evento; a Pismo responde ao cliente por conta própria | HTTP `504` (`{"error":"dependency timeout"}`) |
+| Serviço externo indisponível | Não persistir e não publicar evento | HTTP `503` (`{"error":"dependency unavailable"}`) |
+| Resposta inválida de serviço externo | Não persistir e não publicar evento | HTTP `502` (`{"error":"invalid dependency response"}`) |
+| Falha interna não mapeada | Não persistir e não publicar evento | HTTP `500` (`{"error":"internal server error"}`) |
 
 ## Regras de Negócio e Casos Limite
 
 | ID | Regra ou caso limite | Origem |
 |---|---|---|
-| RN-01 | O ator que envia a requisição é a bandeira. | Confirmado pelo usuário (Rodada 1) |
-| RN-02 | O escopo cobre somente a autorização; clearing, captura, estorno, reversão e consulta ficam fora. | Confirmado pelo usuário (Rodada 1; revisão UUIDv5/MTI 2026-12-29, Rodada 2) |
-| RN-03 | Os campos de entrada são validados quanto à presença e aos formatos/tamanhos descritos na história, acrescidos de `mti` (`^0[0-9]{3}$`). | Confirmado pelo usuário (Rodada 2; revisão UUIDv5/MTI 2026-12-29, Rodadas 1 e 3) + `docs/stories/001-autorizacao-de-transacao.md` |
-| RN-04 | As integrações são chamadas sequencialmente: autenticação do PIN → antifraude → `card-api` → `balances-api` (bloqueio) para todo MTI aceito. | Confirmado pelo usuário (Rodada 2; revisão UUIDv5/MTI 2026-12-29, Rodada 2) |
-| RN-05 | Falha ou recusa em qualquer validação interrompe o fluxo sem gravar autorização e sem publicar evento. | Confirmado pelo usuário (Rodada 2) |
-| RN-06 | A resposta de negócio é `201` para aprovada (`00`) e para recusas (`55`, `05`, `51`, `94`); validação inválida é `400`; falha técnica externa é `502`/`503`/`504`; toda resposta `201` inclui o `mti` de resposta derivado do request. | Confirmado pelo usuário (Rodadas 2 e 5; revisão UUIDv5/MTI 2026-12-29, Rodadas 2 e 3) |
-| RN-07 | Requisição duplicada é identificada pelo `authorization_id` UUIDv5 já existente (calculado dos 9 campos canônicos) e rejeitada com HTTP `201` e `response_code` `94`. | Confirmado pelo usuário (Rodadas 2 e 5; revisão UUIDv5/MTI 2026-12-29, Rodadas 1 e 2) |
-| RN-08 | PIN inválido → `response_code` `55`; recusa do antifraude ou cartão não encontrado → `05`; saldo insuficiente → `51`. | Confirmado pelo usuário (Rodada 5) |
-| RN-09 | Timeout → `504`; serviço indisponível → `503`; resposta inválida → `502`. | Confirmado pelo usuário (Rodada 5) |
-| RN-10 | O valor bloqueado no `balances-api` é movimentado em definitivo apenas no processamento do clearing (fora do escopo). | História original (`docs/stories/001-autorizacao-de-transacao.md`) |
-| RN-11 | Apenas autorizações aprovadas são gravadas em `authorizations` e publicadas no tópico. | Confirmado pelo usuário (Rodadas 2 e 4) |
-| RN-12 | O evento SNS contém a autorização gravada (20 campos da transação incluindo `mti` do request, `authorization_id`, `authorization_id_response`, `response_code`, `created_at`, `x_cid` e `x_tenant`), com `event_type` `authorization.approved`. | Confirmado pelo usuário (Rodada 4; revisões MTI e UUIDv5/MTI 2026-12-29, Rodadas 2 e 3) |
-| RN-13 | A autorização deve ser concluída em até 2 segundos, considerando o tempo total da requisição (validação + chamadas externas + persistência + publicação + resposta). | Confirmado pelo usuário (Rodada 6) |
-| RN-14 | Se o limite total de 2 segundos for excedido, o processamento é interrompido/cancelado sem gravar autorização nem publicar evento, o `authorizer-api` responde HTTP `504` à bandeira e a bandeira responde ao cliente por conta própria. | Confirmado pelo usuário (Rodada 6) |
-| RN-15 | Cada chamada externa tem timeout configurável, e o conjunto fica limitado pelo deadline total de 2 segundos da requisição. | Confirmado pelo usuário (Rodada 6) |
-| RN-16 | O `authorization_id` é um UUIDv5 determinístico calculado com o namespace fixo `fb28686a-3a0a-54e7-99e6-4ae20c3bce32` e o JSON canônico compacto de 9 campos na ordem `mti`, `processing_code`, `transaction_amount` (inteiro em centavos), `transmission_date_time`, `stan`, `card_sequence_number`, `terminal_id`, `merchant_id`, `rrn` (strings); os mesmos 9 campos geram o mesmo UUID. | Confirmado pelo usuário (revisão UUIDv5/MTI 2026-12-29, Rodadas 1 e 3) |
-| RN-17 | O `authorization_id` UUIDv5 é persistido em coluna própria com índice `UNIQUE` e incluído em `event_data.authorization_id`; não é exposto na resposta HTTP. O `authorization_id_response` aleatório de 6 caracteres permanece na resposta e no evento. | Confirmado pelo usuário (revisão UUIDv5/MTI 2026-12-29, Rodadas 1 e 3) |
-| RN-18 | O `mti` da requisição é validado como `^0[0-9]{3}$`; o `mti` da resposta é formado por `1` + os 3 últimos dígitos do request (`0100` → `0110`, `0200` → `0210`, `0400` → `0410`), presente em todos os HTTP `201` (aprovação, recusas de negócio e duplicidade); respostas de erro (`400`/`502`/`503`/`504`/`500`) mantêm apenas `{"error":"..."}`. | Confirmado pelo usuário (revisão UUIDv5/MTI 2026-12-29, Rodadas 2 e 3) |
-| RN-19 | Todo MTI aceito (incluindo `0100`, `0400` e merchant return `0100`/`200000`) segue o fluxo padrão único de autorização, de forma independente; o `authorizer-api` não localiza autorização original nem estorna bloqueio. | Confirmado pelo usuário (revisão UUIDv5/MTI 2026-12-29, Rodada 2) |
-| RN-20 | O `rrn` continua obrigatório (12 caracteres alfanuméricos), persistido, propagado e incluído no cálculo do UUIDv5; o `stan` também compõe o UUIDv5. | Confirmado pelo usuário (revisão UUIDv5/MTI 2026-12-29, Rodada 1) |
-| RN-21 | Em event_data, `mti` continua sendo o MTI do request (ex.: `0100`), não o MTI de resposta. | Confirmado pelo usuário (revisão UUIDv5/MTI 2026-12-29, Rodada 3) |
+| RN-01 | O ator que envia a requisição é a Pismo, por meio do webhook Zero Balance. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 1) |
+| RN-02 | O escopo cobre somente o processamento do webhook de autorização; clearing, captura, estorno, reversão, cancelamento e consulta ficam fora. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 1) + história original |
+| RN-03 | O contrato atual de `POST /v1/authorizations` é substituído pelo contrato Pismo Zero Balance (breaking change), mantendo a mesma rota; a resposta HTTP contém apenas os três campos essenciais `is_approved`, `response_code` e `merchant_denial_code`. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 1 e 2) |
+| RN-04 | O request segue o envelope do sample `{id, entity, fields, card_metadata}`; `entity` deve ser `transaction`; `card_metadata` é objeto JSON livre no nível raiz, podendo conter `account_owner_data`, `additional_service_result_data` e `additional_service_request_data`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 4) + documentação Pismo |
+| RN-05 | A validação segue a coluna `Req` da Pismo (`Y` obrigatório, `N` opcional, `C` condicional), rejeita campos desconhecidos no envelope/`fields` e aceita variações equivalentes entre tabela, descrição e sample nos casos contraditórios (ex.: `processing_code` `"00"` ou 6 dígitos; `entry_mode` opcional; `cardholder_postal_code` e `network_score` como string ou número). | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 4) + documentação Pismo |
+| RN-06 | O `id` do envelope Pismo é usado como `authorization_id` único; qualquer decisão anterior (aprovada ou recusada) com o mesmo `id` é duplicidade e responde `200` com `is_approved:false`, `response_code:"94"`, `merchant_denial_code:"03"`, sem efeitos. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 4) |
+| RN-07 | O fluxo interno chama antifraude e depois `balances-api`; autenticação de PIN e `card-api` são removidos. O antifraude recebe todos os dados da request Pismo. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 5) |
+| RN-08 | Recusas de negócio de antifraude (`05/03`) e saldo (`51/02`) são persistidas em `authorizations`, não publicam SNS e respondem HTTP `200`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+| RN-09 | Todas as decisões de negócio são persistidas; o SNS publica somente aprovações, com `event_type` `authorization.approved`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+| RN-10 | No `balances-api`, o valor bloqueado é `amount_settlement` convertido para decimal com 2 casas (unidades maiores); `account_id` é o inteiro Pismo convertido para string; `processing_code` é repassado; `org_id` é `x-tenant`; `correlation_id` é UUID; os impactos permanecem `available` DEBIT com `consider_available_balance` e `blocked` CREDIT. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 3) + contrato atual do `balances-api` |
+| RN-11 | O `balances-api` precisa ser adaptado em outro repositório para aceitar o `account_id` inteiro da Pismo como string; esta revisão registra a dependência e envia o valor stringificado. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+| RN-12 | A resposta de negócio é HTTP `200`: aprovação `{is_approved:true, response_code:"00"}` sem `merchant_denial_code`; antifraude `{false,"05","03"}`; saldo `{false,"51","02"}`; duplicidade `{false,"94","03"}`. Não há `mti` nem `authorization_id_response` na resposta. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+| RN-13 | Validação inválida → HTTP `400`; timeout/deadline → `504`; indisponível → `503`; resposta inválida → `502`; falha interna → `500`; corpos de erro mantêm `{"error":"mensagem curta"}`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) + decisão anterior preservada |
+| RN-14 | Falhas técnicas não persistem decisão nem publicam evento; o limite total de 2 segundos e os timeouts configuráveis por chamada permanecem. | Confirmado pelo usuário (decisões anteriores preservadas) + revisão 2026-12-30 |
+| RN-15 | O schema da tabela `authorizations` é substituído na mesma tabela: remove as 20 colunas legadas e cria colunas explícitas para os campos Pismo escalares e colunas JSON para objetos/listas, além dos três campos de resposta e `created_at`; não há migração de dados legados. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 4) |
+| RN-16 | O evento SNS contém todos os campos de request Pismo, os três campos essenciais de resposta, `created_at`, `x_cid` e `x_tenant`; somente aprovações publicam. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 1, 3 e 5) |
+| RN-17 | O header `x-cid` recebido é propagado e devolvido no header da resposta; quando ausente, é gerado um UUID, usado como correlação e devolvido no header da resposta. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 5) |
+| RN-18 | O `x-tenant` continua vindo da autenticação da plataforma/Kong; a rota permanece atrás do middleware de auth; o header `Authorization` da Pismo é tratado pela autenticação da plataforma, sem persistência do token. | Derivado de `docs/specs/platform.md` e do middleware atual |
+| RN-19 | Logs não gravam o body da requisição nem valores sensíveis (ex.: `cvv_data`, dados de chip/criptograma, `card_metadata`, dados do portador/documento); spans usam atributos de negócio não sensíveis e propagam `x-cid`/`x-tenant`. | Derivado de `docs/specs/constitution.md` e `docs/specs/platform.md` |
+| RN-20 | O contrato HTTP é breaking change: requisições do contrato legado de 20 campos são rejeitadas como payload inválido; configuração, mocks, OpenAPI, documentação, schema e testes são atualizados na mesma alteração. | Confirmado pelo usuário (revisão 2026-12-30) + `docs/specs/platform.md` |
+| RN-21 | O `response_code` e o `denial_code` recebidos no request Pismo são dados do payload (persistidos/propagados), não a decisão retornada pelo `authorizer-api`. | Documentação Pismo + revisão 2026-12-30 |
+| RN-22 | O timestamp `transaction_timestamp` é aceito no formato local `yyyy-MM-ddThh:mm:ss` sem TZ e persistido/encaminhado conforme o contrato Pismo; não há derivação de MTI de resposta. | Documentação Pismo + revisão 2026-12-30 |
 
 ## Contratos e Dados
 
 ### Entrada / requisição (ou comando)
 
-`POST /v1/authorizations`, `Content-Type: application/json`, corpo JSON em `snake_case`. Todos os campos de entrada são obrigatórios.
+`POST /v1/authorizations`, `Content-Type: application/json`, corpo JSON com o envelope do webhook Zero Balance da Pismo (limite de corpo permanece 1 MiB). O envelope contém `id`, `entity`, `fields` e `card_metadata`:
 
 | Campo/parâmetro | Tipo | Obrigatório | Regra |
 |---|---|---|---|
-| `mti` | string | sim | Message Type Indicator com exatamente 4 dígitos começando por `0` (`^0[0-9]{3}$`), ex.: `0100`, `0200`, `0400`; não há tratamento especial por valor (todo MTI segue o fluxo padrão). Compõe o UUIDv5, é persistido, enviado a PIN/antifraude e mantido como `event_data.mti`. |
-| `pan` | string | sim | Número do cartão do portador ou token de rede; pode conter dígitos/token conforme a história. |
-| `processing_code` | string | sim | 6 dígitos que identificam o tipo da transação (ex.: `003000` crédito à vista, `002000` débito). |
-| `transaction_amount` | inteiro | sim | Valor total em centavos; não usar `float`. |
-| `transmission_date_time` | string | sim | Data/hora de transmissão no formato `MMDDhhmmss`. |
-| `stan` | string | sim | Número sequencial do terminal/adquirente para rastrear a transação. |
-| `local_time_date` | string | sim | Hora (`hhmmss`) e data (`MMDD`) locais da maquininha. |
-| `expiration_date` | string | sim | Data de validade do cartão no formato `AAMM`. |
-| `mcc` | string | sim | 4 dígitos do ramo de atividade do lojista. |
-| `pos_entry_mode` | string | sim | Modo de captura (ex.: `051`, `071`, `801`, `901`). |
-| `card_sequence_number` | string | sim | Número de sequência do aplicativo no chip EMV. |
-| `pos_condition_code` | string | sim | Código do ambiente da venda (ex.: `00`). |
-| `track_2_data` | string | sim | Dados equivalentes à trilha magnética 2. |
-| `rrn` | string | sim | Código alfanumérico de 12 posições para conciliação. |
-| `terminal_id` | string | sim | Identificação do terminal POS (8 posições). |
-| `merchant_id` | string | sim | Identificação do estabelecimento na adquirente (15 posições). |
-| `card_acceptor_name_location` | string | sim | Nome fantasia, cidade e país do estabelecimento (40 posições). |
-| `currency_code` | string | sim | Código numérico ISO 4217 da moeda (`986` para Real Brasileiro). |
-| `pin_data` | string | sim | Bloco criptografado da senha (PIN Block). |
-| `icc_emv_system_related_data` | string | sim | Dados do chip/contactless em TLV, incluindo ARQC, ATC e TVR. |
+| `id` | string | Y | Database transaction ID da Pismo; usado como `authorization_id` único e chave de duplicidade. |
+| `entity` | string | Y | Enum `transaction`. |
+| `fields` | object | Y | Campos da transação conforme tabela abaixo. |
+| `card_metadata` | object | N | Objeto JSON livre com informações do cartão; pode conter `account_owner_data`, `additional_service_result_data` e `additional_service_request_data`. |
 
-> **Nota**: `terminal_id` e `merchant_id` correspondem ao item "Terminal ID / Merchant ID" da história (8 e 15 posições). Os nomes em `snake_case` derivam dos nomes dos campos da história. O `authorization_id` UUIDv5 é calculado a partir dos 9 campos `mti`, `processing_code`, `transaction_amount`, `transmission_date_time`, `stan`, `card_sequence_number`, `terminal_id`, `merchant_id` e `rrn` (incluindo, portanto, `stan` e `rrn`); os demais campos não participam do UUIDv5. O `rrn` permanece obrigatório.
+Campos de `fields` (todos os 65 campos do sample/tabela Pismo):
+
+| Campo/parâmetro | Tipo | Obrigatório | Regra |
+|---|---|---|---|
+| `mti` | string | Y | MTI (ex.: 0100, 0110, 0120). |
+| `card_id` | int | Y | ID do cartão na Pismo. |
+| `account_id` | int | Y | ID da conta na Pismo (inteiro; enviado stringificado ao balances-api). |
+| `amount_transaction` | number | N | Valor na moeda do portador. |
+| `amount_local` | number | Y | Valor na moeda do estabelecimento. |
+| `amount_settlement` | number | Y | Valor na moeda de liquidação; usado no bloqueio do balances-api. |
+| `transaction_timestamp` | string | Y | Data/hora local sem TZ, formato yyyy-MM-ddThh:mm:ss. |
+| `processing_code` | string | Y | Código de processamento Pismo (descrição cita 6 dígitos; sample usa "00"). |
+| `currency` | string | Y | Moeda ISO 4217 (ex.: 986). |
+| `payment_card_brand` | string | N | Bandeira (Visa/Mastercard) ou null. |
+| `merchant_id_code` | string | N | Código do estabelecimento na rede. |
+| `merchant_name` | string | N | Nome do estabelecimento. |
+| `merchant_city` | string | N | Cidade do estabelecimento. |
+| `merchant_state_or_country_code` | string | N | UF/país do estabelecimento. |
+| `merchant_terminal_id` | string | N | ID do terminal no adquirente. |
+| `atc_chip` | string | N | ATC vindo da rede ISO 8583. |
+| `atc_database` | string | N | ATC do banco da Pismo (array em string) ou null. |
+| `cvv_data` | string | N | Dado de CVV. |
+| `entry_mode` | string | N | Modo de entrada do PAN (texto cita obrigatório e 3/4 dígitos; coluna Req=N). |
+| `mcc` | string | N | MCC do estabelecimento. |
+| `card_type` | string | N | PLASTIC, VIRTUAL, TEMPORARY ou RECURRING. |
+| `country_code` | string | N | País ISO 3166-1 do emissor. |
+| `chip_validation` | bool | N | Flag de validação do chip. |
+| `postal_code` | string | N | CEP do emissor. |
+| `chip_cryptogram_information_data` | string | N | Dados do criptograma do chip ou null. |
+| `chip_transaction_date` | string | N | Data do chip yymmdd ou null. |
+| `chip_transaction_type` | string | N | Tipo de transação do chip. |
+| `chip_amount_authorized` | string | N | Valor autorizado no chip (string) ou null. |
+| `chip_transaction_currency_code` | string | N | Moeda do chip ou null. |
+| `chip_application_interchange_profile` | string | N | Perfil de intercâmbio do chip ou null. |
+| `chip_terminal_country_code` | string | N | País do terminal no chip ou null. |
+| `chip_cardholder_verification_method` | string | N | Método de verificação do portador no chip ou null. |
+| `chip_terminal_capabilities` | string | N | Capacidades do terminal ou null. |
+| `chip_amount_other` | string | N | Valor de cashback/9F03 ou null. |
+| `chip_application_transaction_counter` | string | N | ATC do chip (DE120) ou null. |
+| `cardholder_postal_code` | string | Y | CEP do portador para AVS (string ou número no sample; ver RN de validação). |
+| `transaction_type` | string | N | Tipo da transação (2 primeiros dígitos do processing code) ou null. |
+| `nsu` | string | N | NSU da autorização. |
+| `retrieval_reference_number` | string | N | RRN gerado no POS. |
+| `authorization_code` | string | Y | Código de autorização de 6 caracteres alfanuméricos. |
+| `incoming_authorization_code` | string | C | Código original da rede, presente só quando a rede fornece. |
+| `response_code` | string | Y | Código de resposta de rede de 2 dígitos (ex.: 00, 51, 57, 96). |
+| `terminal_capability` | string | N | Código de entrada do POS ou null. |
+| `tvr` | string | N | Terminal Verification Results ou null. |
+| `cvr` | string | N | Card Verification Results ou null. |
+| `number_of_installments` | int | N | Número de parcelas. |
+| `network_score` | number | N | Score da rede (number; sample usa "0"). |
+| `pos_postal_code` | string | N | CEP do terminal. |
+| `acquirer_code` | string | N | Código do adquirente. |
+| `denial_code` | string | N | Código de motivo de negação. |
+| `financial_network_code` | string | N | Código financeiro da rede. |
+| `banknet_reference_number` | string | N | Referência BankNet. |
+| `cvv_presence` | bool | N | Flag de presença de CVV. |
+| `password_present` | bool | N | Flag de uso de senha. |
+| `original_network_data` | object | Y | Mensagem ISO-8583 bruta sem campos sensíveis (objeto). |
+| `account_type` | string | N | 00 não especificada, 10 poupança, 20 corrente, 30 crédito. |
+| `validation_results` | array<object> | N | Lista de validações executadas (name, status, reason, description). |
+| `program_id` | int | N | ID do programa. |
+| `token_id` | int | N | ID do token do portador. |
+| `wallet_id` | string | N | ID da carteira. |
+| `cardholder_street_number` | string | Y | Número do endereço do portador para AVS (string; sample número). |
+| `cardholder_street_address` | string | Y | Endereço do portador para AVS. |
+| `match_address` | bool | N | Flag de match de endereço. |
+| `match_postal_code` | bool | N | Flag de match de CEP. |
+| `no_address_data` | bool | N | Flag de ausência de dados de endereço. |
+
+Campos condicionais conhecidos dentro de `card_metadata` (o restante do objeto é livre):
+
+| Campo/parâmetro | Tipo | Obrigatório | Regra |
+|---|---|---|---|
+| `account_owner_data` | array<object> | C | Obrigatório quando `additional_service_request_data.account_name_request="Y"`; itens com `account_owner_type`, `account_owner_name_first`, `account_owner_name_middle`, `account_owner_name_last` e, quando enviado, `additional_service_result_data`. |
+| `account_name_request_result` | string | C | `NAME_MATCH_PERFORMED`, `NAME_MATCH_NOT_PERFORMED` ou `NAME_MATCH_NOT_SUPPORTED`; exigido quando `account_name_request="I"`. |
+| `full_name_account_match_decision` / `last_name_account_match_decision` / `middle_name_account_match_decision` / `first_name_account_match_decision` | string | C | `MATCH`, `PARTIAL_MATCH`, `NO_MATCH` ou `UNVERIFIED`; exigidos conforme condição de `account_name_request="Y"`. |
+| `additional_service_result_data` | object | C | Resultado do account name request; exigido conforme condição de `account_name_request="Y"`. |
+| `additional_service_request_data` | object | C | Contém `account_name_request` com valores possíveis `I` ou `Y`. |
+
+> **Nota de validação**: o `id` fica no envelope, não dentro de `fields`. Os campos `account_owner_data`, `additional_service_result_data` e `additional_service_request_data` ficam em `card_metadata` conforme o sample. `original_network_data` é objeto obrigatório (pode ser `{}`). `cardholder_postal_code` aparece uma vez no sample após `chip_application_transaction_counter`, mas a tabela Pismo a marca como `Y` na regra de AVS; por isso é tratada como obrigatória e aceita string ou número. `processing_code` aceita `"00"` e códigos de 6 dígitos; `entry_mode` é opcional pela coluna `Req=N`, apesar do texto citar obrigatoriedade. Valores `N`/`C` são aceitos, persistidos e propagados quando presentes. Campos desconhecidos no envelope ou em `fields` são rejeitados; dentro de `card_metadata` chaves arbitrárias são aceitas.
 
 ### Saída / resposta
 
-JSON em `snake_case` para todas as respostas HTTP `201` (aprovação, recusas de negócio e duplicidade):
+JSON em `snake_case` para respostas de negócio HTTP `200`:
 
 | Campo | Tipo | Regra |
 |---|---|---|
-| `mti` | string | MTI de resposta derivado do request pela posição de função (`0` request → `1` response): `"1"` + os 3 últimos dígitos do `mti` recebido (ex.: `0100` → `0110`, `0200` → `0210`, `0400` → `0410`). Presente em todos os HTTP `201`; ausente nos corpos de erro `{"error":"..."}`. |
-| `authorization_id_response` | string | Código de aprovação de 6 caracteres `[A-Z0-9]` gerado com `crypto/rand`; presente na aprovação; omitido nas recusas de negócio (`05`, `51`, `55`, `94`). |
-| `response_code` | string | 2 dígitos: `00` aprovada, `05` não autorizada, `51` saldo insuficiente, `55` senha incorreta, `94` duplicata. |
+| `is_approved` | bool | `true` na aprovação; `false` em recusas de antifraude, saldo e duplicidade. |
+| `response_code` | string | 2 dígitos: `00` aprovada; `05` recusa antifraude; `51` saldo insuficiente; `94` duplicidade. |
+| `merchant_denial_code` | string | `03` (não tentar novamente) para recusa antifraude e duplicidade; `02` (não aprovar neste momento) para saldo insuficiente; omitido na aprovação. |
 
-O `authorization_id` UUIDv5 é uma chave técnica persistida e enviada no evento SNS; **não** aparece no JSON de resposta HTTP.
+Mapa de respostas de negócio:
 
-Status HTTP: `201` para aprovada e recusas de negócio; `400` para validação; `502`/`503`/`504` para falhas técnicas externas; `500` para falha interna. Os corpos de erro mantêm o contrato `{"error":"mensagem curta"}` sem `mti` (DC10).
+| Resultado | HTTP | Corpo |
+|---|---|---|
+| Aprovada | `200` | `{"is_approved":true,"response_code":"00"}` |
+| Recusa antifraude | `200` | `{"is_approved":false,"response_code":"05","merchant_denial_code":"03"}` |
+| Saldo insuficiente | `200` | `{"is_approved":false,"response_code":"51","merchant_denial_code":"02"}` |
+| Duplicidade | `200` | `{"is_approved":false,"response_code":"94","merchant_denial_code":"03"}` |
 
-### Definição canônica do `authorization_id` (UUIDv5)
+Não são retornados `mti`, `authorization_id`, `authorization_id_response` nem campos não essenciais da documentação Pismo. Erros de validação/técnicos mantêm o corpo `{"error":"mensagem curta"}`.
 
-- **Versão**: UUIDv5 (SHA-1) usando `github.com/google/uuid` (`uuid.NewSHA1`).
-- **Namespace fixo**: `fb28686a-3a0a-54e7-99e6-4ae20c3bce32`, constante literal no domínio (valor derivado de `UUIDv5(NAMESPACE_URL, "https://github.com/clodoaldomarques/authorizer-api/authorization")`).
-- **Payload**: JSON compacto (sem espaços), codificado em UTF-8, com os 9 campos nesta ordem exata: `mti`, `processing_code`, `transaction_amount`, `transmission_date_time`, `stan`, `card_sequence_number`, `terminal_id`, `merchant_id`, `rrn`.
-- **Tipos no JSON**: `transaction_amount` como número inteiro em centavos; todos os outros 8 campos como string. Exemplo:
-  `{"mti":"0100","processing_code":"003000","transaction_amount":1234,"transmission_date_time":"1227120000","stan":"000123","card_sequence_number":"001","terminal_id":"12345678","merchant_id":"123456789012345","rrn":"123456789012"}`
-- **Propriedade**: os mesmos 9 campos produzem sempre o mesmo `authorization_id`; qualquer alteração em um dos 9 campos produz outro UUID.
+Status HTTP: `200` para aprovação e recusas de negócio; `400` para validação; `502`/`503`/`504` para falhas técnicas externas; `500` para falha interna. O `x-cid` é devolvido no header da resposta (o recebido ou o UUID gerado quando ausente).
 
 ### Eventos, integrações e headers
 
-- **Headers**: propagar `x-cid` e `x-tenant` às integrações e ao evento de autorização.
-- **Serviço de autenticação**: chamada HTTP/JSON para validar o PIN Block (payload inclui `mti`); aprovação ou recusa (`55`); contrato REST/JSON detalhado na spec (`sdd-plan`/DC2).
-- **Serviço de antifraude**: chamada HTTP/JSON para avaliar o risco (payload inclui `mti`); aprovação ou recusa (`05`); contrato REST/JSON detalhado na spec (`sdd-plan`/DC3).
-- **card-api**: chamada HTTP/JSON para obter o `account_id` UUID string a partir do PAN; `404` → `201`/`05` (DC4/DC5).
-- **balances-api**: chamada HTTP/JSON para bloquear o valor da autorização (`available` DEBIT com `consider_available_balance` e `blocked` CREDIT); confirmação de bloqueio ou saldo insuficiente (`51`); não há mais impactos de estorno/reversão (DC7/DC8; revisão UUIDv5/MTI 2026-12-29).
-- **Tópico SNS**: publicar evento no tópico configurado em `SNS_TOPIC_ARN` (`authorizer-api-sns-topic` no ambiente local) com envelope `{event_id, event_type: "authorization.approved", event_data, event_date}`; `event_data` contém os 20 campos da transação (incluindo `mti` do request), `authorization_id` (UUIDv5), `authorization_id_response`, `response_code`, `created_at`, `x_cid` e `x_tenant`. O `event_data.mti` é sempre o MTI recebido no request, não o MTI de resposta.
-- **Timeout**: cada chamada externa deve ter timeout configurável, subordinado ao deadline total de 2 segundos.
+- **Headers**: `x-cid` é opcional na requisição; se recebido, é propagado e devolvido no header da resposta; se ausente, o `authorizer-api` gera um UUID, usa como correlação e devolve no header. `x-tenant` continua sendo obtido da autenticação da plataforma (gateway/Kong injeta e chamadas diretas exigem o header), e é propagado ao antifraude, `balances-api` e evento. `Authorization`/autenticação continuam sob responsabilidade da plataforma; o token não é persistido.
+- **Serviço de antifraude**: `POST {ANTIFRAUD_URL}/v1/fraud-evaluations` com todos os dados da request Pismo (envelope completo `{id, entity, fields, card_metadata}`), headers `x-cid` e `x-tenant`; resposta HTTP `200` `{approved: bool}`. O serviço é fictício/ainda não existe no portfólio; o contrato é mockado nos testes. Qualquer outro status, timeout ou resposta inválida é falha técnica.
+- **balances-api**: `POST {BALANCES_API_URL}/v1/balances/accounts/entries` com `correlation_id` UUID, `processing_code` = `fields.processing_code`, `account_id` = `fields.account_id` inteiro convertido para string, `org_id` = `x-tenant`, `impacts` com `available` DEBIT de `amount_settlement` (decimal com 2 casas) com regra `consider_available_balance` e `blocked` CREDIT do mesmo valor; headers `x-cid`/`x-tenant`. HTTP `200` confirma o bloqueio; HTTP `400` `ERR0003` contendo `insuficient balance` resulta em `51/02`; demais falhas são técnicas. Dependência: o `balances-api` precisa aceitar `account_id` Pismo (string de inteiro) em mudança separada em outro repositório.
+- **Tópico SNS**: publicar somente aprovações no tópico `SNS_TOPIC_ARN` (`authorizer-api-sns-topic` no ambiente local) com envelope `{event_id, event_type: "authorization.approved", event_data, event_date}`; `event_data` contém todos os campos de request Pismo (`id`, `entity`, `fields`, `card_metadata`), os três campos essenciais de resposta (`is_approved`, `response_code`, `merchant_denial_code`), `created_at`, `x_cid` e `x_tenant`. O publisher não loga o payload do evento.
+- **Timeout**: cada chamada externa tem timeout configurável, subordinado ao deadline total de 2 segundos da requisição.
 
 ### Persistência / schema
 
-Tabela MySQL `authorizations`, gravando apenas autorizações aprovadas:
+Tabela MySQL `authorizations`, substituindo as colunas legadas na mesma tabela (breaking change, sem migração de dados):
 
-- os 20 campos de entrada da requisição (incluindo `mti CHAR(4) NOT NULL`);
-- `authorization_id CHAR(36) NOT NULL` com índice `UNIQUE` (UUIDv5 canônico em minúsculas);
-- `authorization_id_response`;
-- `response_code`;
-- `created_at`.
+- `authorization_id` (`VARCHAR(255) NOT NULL` com índice `UNIQUE`) armazenando o `id` Pismo; mantém `id BIGINT AUTO_INCREMENT PRIMARY KEY` e `created_at DATETIME(3)` UTC;
+- colunas explícitas para todos os campos escalares do envelope/`fields` Pismo, com nulabilidade conforme `Req` (`Y` obrigatório, `N`/`C` opcionais);
+- colunas JSON para objetos/listas (`card_metadata`, `original_network_data`, `validation_results`, e blocos condicionais conhecidos `account_owner_data`, `additional_service_result_data`, `additional_service_request_data`);
+- três campos essenciais da resposta: `is_approved BOOLEAN NOT NULL`, `response_code CHAR(2) NOT NULL`, `merchant_denial_code` anulável (nulo na aprovação);
+- todas as decisões de negócio (aprovadas e recusas de antifraude/saldo) são insertadas; duplicidade não insere novo registro; erros de validação/técnicos não são persistidos;
+- aprovações são inseridas em transação junto com a publicação do SNS, com commit após o sucesso do SNS; recusas de negócio são inseridas sem SNS.
 
-A chave primária `id BIGINT AUTO_INCREMENT` é mantida; a antiga `UNIQUE KEY uq_authorizations_duplicate (rrn, stan, terminal_id, merchant_id, mti)` é removida. A duplicidade é identificada exclusivamente pelo `authorization_id` UUIDv5; conflito de insert (MySQL `1062`) também resulta em `201`/`94`. O projeto não possui ferramenta de migração: a alteração é feita no DDL de `scripts/sql/init.sql` (DC28).
+A alteração é feita em `scripts/sql/init.sql` (projeto sem ferramenta de migração) e o ConfigMap de schema em `scripts/k8s/`, se existir, deve ficar alinhado. Um volume MySQL local antigo precisa ser recriado.
 
 ### Erros e status
 
 | Situação | Status/código | Corpo/mensagem |
 |---|---|---|
-| Validação de campos (incluindo `mti`) | HTTP `400` | `{"error":"validation failed: <field>"}` ou `{"error":"invalid payload"}` |
-| PIN inválido | HTTP `201`, `mti` de resposta derivado, `response_code` `55` | JSON de resposta sem `authorization_id_response` |
-| Recusa do antifraude | HTTP `201`, `mti` de resposta derivado, `response_code` `05` | JSON de resposta sem `authorization_id_response` |
-| Cartão não encontrado no `card-api` | HTTP `201`, `mti` de resposta derivado, `response_code` `05` | JSON de resposta sem `authorization_id_response` |
-| Saldo insuficiente | HTTP `201`, `mti` de resposta derivado, `response_code` `51` | JSON de resposta sem `authorization_id_response` |
-| Duplicata (`authorization_id` UUIDv5) | HTTP `201`, `mti` de resposta derivado, `response_code` `94` | JSON de resposta sem `authorization_id_response` |
+| JSON inválido, campo `Y` ausente, campo desconhecido ou tipo/condição inválida | HTTP `400` | `{"error":"invalid payload"}` ou `{"error":"validation failed: <field>"}` |
+| Recusa do antifraude | HTTP `200` | `{"is_approved":false,"response_code":"05","merchant_denial_code":"03"}` (persistida, sem SNS) |
+| Saldo insuficiente no `balances-api` | HTTP `200` | `{"is_approved":false,"response_code":"51","merchant_denial_code":"02"}` (persistida, sem SNS) |
+| Duplicidade (`id` Pismo já persistido) | HTTP `200` | `{"is_approved":false,"response_code":"94","merchant_denial_code":"03"}` (sem novo registro/SNS) |
 | Timeout externo ou limite total de 2s | HTTP `504` | `{"error":"dependency timeout"}` |
 | Serviço externo indisponível | HTTP `503` | `{"error":"dependency unavailable"}` |
 | Resposta inválida de serviço externo | HTTP `502` | `{"error":"invalid dependency response"}` |
@@ -227,126 +288,96 @@ A chave primária `id BIGINT AUTO_INCREMENT` é mantida; a antiga `UNIQUE KEY uq
 
 ## Requisitos Não Funcionais
 
-- **Segurança/isolamento**: a rota de negócio fica atrás do middleware de auth do `core-sdk` (gateway com `x-tenant`/`x-caller`); propagar `x-tenant`. Mascarar `pan` nos logs (ex.: 6 primeiros + 4 últimos); nunca logar `pin_data`, `track_2_data` nem `icc_emv_system_related_data`. Persistir os campos recebidos conforme decisão, protegendo segredos e credenciais. O `authorization_id` UUIDv5 é chave técnica persistida e presente no evento, mas não é exposto na resposta HTTP.
-- **Observabilidade**: toda requisição passa por tracer/logger/telemetria do `core-sdk`; propagar `x-cid` e `x-tenant` às chamadas externas e ao evento; usar spans e logs estruturados sem expor dados sensíveis.
-- **Performance/limites**: a autorização deve ser concluída em até **2 segundos**, considerando o tempo total da requisição (validação + chamadas externas + persistência + publicação + resposta). Se o limite for excedido, o processamento é interrompido/cancelado, o `authorizer-api` responde HTTP `504` à bandeira e a bandeira responde ao cliente por conta própria; não deve gravar autorização nem publicar evento. Cada chamada externa tem timeout configurável, subordinado ao deadline total de 2 segundos. Não há paginação neste endpoint de criação. A verificação de duplicidade usa o índice `UNIQUE` da coluna `authorization_id`.
-- **Configuração/ambiente**: reutilizar `MYSQL_*`, `SNS_TOPIC_ARN` e `AWS_*` existentes; adicionar configuração para URLs/endpoints e timeouts por chamada dos serviços externos, subordinados ao deadline total de 2 segundos (nomes das variáveis e valores default por chamada a definir pelo `sdd-plan`). O namespace do UUIDv5 é constante no código do domínio, sem nova variável de ambiente.
-- **Compatibilidade/retrocompatibilidade**: novo endpoint e nova tabela; não há contrato existente de autorização a preservar. Esta revisão altera o contrato da resposta HTTP (passa a incluir `mti` de resposta), adiciona `authorization_id` ao `event_data`, remove a unique key composta e substitui o `DuplicateKey` por UUIDv5; atualizar `scripts/sql/init.sql` (sem ferramenta de migração), `api/openapi.yaml`, `scripts/docker/mockserver/expectations.json`, `docs/specs/platform.md`, `README.md`, `AGENTS.md`, `spec.md`, `plan.md` e `tasks.md`.
-- **Outros**: valores monetários no domínio com `shopspring/decimal` (nunca `float64`), conforme a constituição; persistência concluída antes da publicação do evento; o UUIDv5 é calculado no domínio com `github.com/google/uuid` a partir dos 9 campos canônicos, sem `float64`.
+- **Segurança/isolamento**: manter a rota atrás do middleware de auth do `core-sdk`/gateway com `x-tenant`; propagar `x-tenant`. Logs não gravam body (`LogRequestBody=false`) nem dados sensíveis do payload Pismo (ex.: `cvv_data`, `chip_cryptogram_information_data`, `card_metadata`, dados do portador/documento); tokens de `Authorization` não são persistidos. Persistir os campos necessários conforme o escopo, protegendo credenciais.
+- **Observabilidade**: toda requisição passa por tracer/logger/telemetria do `core-sdk`; `x-cid` é recebido ou gerado, propagado às chamadas externas e ao evento e devolvido no header da resposta; usar spans e logs estruturados sem body/dados sensíveis, com atributos de negócio não sensíveis (ex.: `authorization_id`/`id` Pismo, `response_code`).
+- **Performance/limites**: a autorização deve ser concluída em até **2 segundos**, considerando validação + chamadas externas + persistência + publicação + resposta; se exceder, o processamento é interrompido/cancelado, o `authorizer-api` responde HTTP `504` e não grava decisão nem publica evento. Cada chamada externa tem timeout configurável subordinado ao deadline total (defaults anteriores preservados). Corpo máximo de 1 MiB; sem paginação; duplicidade usa índice `UNIQUE` em `authorization_id`.
+- **Configuração/ambiente**: reutilizar `MYSQL_*`, `SNS_TOPIC_ARN`, `AWS_*`, `ANTIFRAUD_URL`/`ANTIFRAUD_TIMEOUT` e `BALANCES_API_URL`/`BALANCES_API_TIMEOUT`; remover configuração e mocks de autenticação de PIN e `card-api` (`AUTH_SERVICE_*`, `CARD_API_*`). Nenhuma nova variável obrigatória para `x-cid` (UUID gerado em runtime).
+- **Compatibilidade/retrocompatibilidade**: breaking change no mesmo endpoint `POST /v1/authorizations`; o contrato legado de 20 campos deixa de ser aceito. Atualizar na mesma alteração `api/openapi.yaml`, `scripts/docker/mockserver/expectations.json`, `docs/specs/001-autorizacao-de-transacao/{spec.md,plan.md,tasks.md}`, `docs/specs/README.md`, `docs/specs/platform.md`, `scripts/sql/init.sql`, `scripts/k8s/`, `.env.example`, `docker-compose.yaml`, `README.md`, `AGENTS.md` e testes. Sem ferramenta de migração; recriar volume MySQL local antigo.
+- **Outros**: valores monetários/decimal no domínio com `shopspring/decimal` (nunca `float64`), conforme a constituição; arquitetura hexagonal (core sem adapters/transporte/config); persistência transacional antes de efeito externo conforme fluxo; respostas de erro sem detalhes internos.
 
 ## Critérios de Aceite Preliminares
 
-### US1 — Autorização aprovada (Prioridade: P1)
+### US1 — Contrato Pismo e validação do envelope/fields (Prioridade: P1)
 
-Como bandeira, quero enviar uma autorização válida e receber a aprovação.
+Como cliente Pismo, quero que o `authorizer-api` aceite o envelope e todos os campos do webhook Zero Balance conforme a documentação e rejeite payloads inválidos.
+
+**Por que esta prioridade**: é a porta de entrada do novo contrato e evita efeitos colaterais com dados inválidos.
+
+**Teste independente**: enviar o sample Pismo e variações de campos `Y`/`N`/`C`, campos desconhecidos e o payload legado de 20 campos.
+
+**Cenários de aceitação**:
+
+1. **Dado** um payload Pismo válido com envelope `{id, entity:"transaction", fields, card_metadata}`, **Quando** a requisição chega ao endpoint, **Então** o sistema aceita os 65 campos de `fields`, aceita `card_metadata` no nível raiz com chaves arbitrárias e segue para verificação de duplicidade/antifraude.
+2. **Dado** um payload sem campo `Y` (ex.: `mti`, `card_id`, `account_id`, `amount_local`, `amount_settlement`, `transaction_timestamp`, `processing_code`, `currency`, `authorization_code`, `response_code`, `original_network_data`, `cardholder_postal_code`, `cardholder_street_number` ou `cardholder_street_address`), **Quando** validado, **Então** responde HTTP `400` com `{"error":"validation failed: <campo>"}` sem chamar integrações, sem persistir e sem publicar evento.
+3. **Dado** um payload com campo desconhecido no envelope/`fields`, `entity` diferente de `transaction` ou JSON malformado, **Quando** validado, **Então** responde HTTP `400` com `{"error":"invalid payload"}` ou `{"error":"validation failed: <campo>"}` sem efeitos.
+4. **Dado** o sample Pismo com as divergências conhecidas (`processing_code:"00"`, `cardholder_postal_code` numérico, `network_score:"0"`, `entry_mode` ausente), **Quando** validado, **Então** é aceito conforme a regra de variações equivalentes.
+
+### US2 — Fluxo aprovado antifraude → balances-api → MySQL → SNS → HTTP 200 (Prioridade: P1)
+
+Como cliente Pismo, quero que uma autorização aprovada seja bloqueada no saldo, persistida e publicada no SNS, recebendo HTTP `200` com os campos essenciais.
 
 **Por que esta prioridade**: é o fluxo principal da funcionalidade.
 
-**Teste independente**: `POST /v1/authorizations` com payload válido e fakes/mocks retornando aprovação em PIN, antifraude, `card-api` e bloqueio.
+**Teste independente**: payload Pismo válido com fakes/mocks de antifraude aprovando e `balances-api` bloqueando o valor `amount_settlement`; verificar chamadas, banco, SNS e resposta.
 
 **Cenários de aceitação**:
 
-1. **Dado** uma requisição válida e não duplicada, **Quando** o PIN é válido, o antifraude aprova, o `card-api` retorna o `account_id` e o `balances-api` bloqueia o valor, **Então** o sistema grava a autorização em `authorizations` com o `authorization_id` UUIDv5, publica o evento no tópico SNS com `authorization_id` e `mti` do request em `event_data`, responde HTTP `201` com `mti` de resposta derivado, `response_code` `00` e `authorization_id_response`, tudo em até 2 segundos.
-2. **Dado** uma requisição válida, **Quando** o fluxo é executado, **Então** as integrações são chamadas na ordem autenticação do PIN → antifraude → `card-api` → `balances-api`.
-3. **Dado** uma requisição com `mti=0100`, **Quando** aprovada, **Então** a resposta HTTP contém `mti="0110"` e o evento contém `event_data.mti="0100"` e `event_data.authorization_id` igual ao UUIDv5 persistido.
+1. **Dado** um payload Pismo válido e `id` não duplicado, **Quando** o antifraude aprova e o `balances-api` confirma o bloqueio, **Então** o sistema grava a decisão aprovada em `authorizations` (com todos os campos Pismo e resposta `00`), publica `authorization.approved` no SNS com todos os campos de request + três campos de resposta + metadados e responde HTTP `200` com `{"is_approved":true,"response_code":"00"}` sem `merchant_denial_code`.
+2. **Dado** o fluxo aprovado, **Quando** as integrações são chamadas, **Então** a ordem é antifraude → `balances-api`, sem chamadas de PIN nem `card-api`; o antifraude recebe o envelope completo da request Pismo; o `balances-api` recebe `account_id` stringificado, `processing_code` do payload, `org_id`=`x-tenant` e o valor `amount_settlement` em decimal com 2 casas.
+3. **Dado** `x-cid` ausente na requisição, **Quando** a resposta é enviada, **Então** o `authorizer-api` gera um UUID, usa-o como correlação e o devolve no header `x-cid` da resposta; com `x-cid` presente, o valor é ecoado no header e propagado às integrações/evento.
 
-### US2 — Recusas de negócio (Prioridade: P1)
+### US3 — Recusas de negócio persistidas sem SNS e HTTP 200 (Prioridade: P1)
 
-Como bandeira, quero receber o `response_code` correspondente quando a autorização for recusada.
+Como cliente Pismo, quero receber a recusa de negócio no contrato essencial e ter a decisão auditada no banco, sem evento de aprovação.
 
-**Por que esta prioridade**: cobre as recusas previstas no contrato da bandeira.
+**Por que esta prioridade**: cobre as recusas de antifraude e saldo e a auditoria exigida.
 
-**Teste independente**: payloads válidos com fakes/mocks retornando recusa em cada etapa separadamente.
-
-**Cenários de aceitação**:
-
-1. **Dado** um PIN inválido, **Quando** a autorização é processada, **Então** a resposta é HTTP `201` com `mti` de resposta derivado, `response_code` `55` e sem `authorization_id_response`, sem gravar autorização e sem publicar evento.
-2. **Dado** uma recusa do antifraude, **Quando** a autorização é processada, **Então** a resposta é HTTP `201` com `mti` de resposta derivado, `response_code` `05` e sem `authorization_id_response`, sem gravar autorização e sem publicar evento.
-3. **Dado** cartão não encontrado no `card-api` (`404`), **Quando** a autorização é processada, **Então** a resposta é HTTP `201` com `mti` de resposta derivado, `response_code` `05` e sem `authorization_id_response`, sem gravar autorização e sem publicar evento.
-4. **Dado** saldo insuficiente no `balances-api`, **Quando** a autorização é processada, **Então** a resposta é HTTP `201` com `mti` de resposta derivado, `response_code` `51` e sem `authorization_id_response`, sem gravar autorização e sem publicar evento.
-
-### US3 — Validação de campos (Prioridade: P1)
-
-Como bandeira, quero que requisições inválidas sejam rejeitadas antes das integrações.
-
-**Por que esta prioridade**: evita chamadas e efeitos colaterais com dados inválidos.
-
-**Teste independente**: payloads com campo ausente e com formato/tamanho inválido, incluindo `mti` fora de `^0[0-9]{3}$`.
+**Teste independente**: payloads válidos com mocks de recusa do antifraude e de saldo insuficiente no `balances-api`, verificando HTTP, banco e ausência de SNS.
 
 **Cenários de aceitação**:
 
-1. **Dado** um payload com campo obrigatório ausente ou formato/tamanho inválido entre os 20 campos, **Quando** a requisição chega ao endpoint, **Então** o sistema responde HTTP `400` com `{"error":"validation failed: <campo>"}` (ou `{"error":"invalid payload"}` para JSON inválido), não chama autenticação, antifraude, `card-api` nem `balances-api`, não grava autorização e não publica evento.
-2. **Dado** `mti` ausente, vazio, com menos/mais de 4 dígitos, com caractere não numérico ou não começando por `0` (ex.: `1100`), **Quando** a requisição chega, **Então** o sistema responde HTTP `400` com `{"error":"validation failed: mti"}` e não executa o fluxo.
+1. **Dado** um payload válido e antifraude recusando, **Quando** processado, **Então** a resposta é HTTP `200` com `{"is_approved":false,"response_code":"05","merchant_denial_code":"03"}`, a decisão é persistida em `authorizations` e nenhum evento SNS é publicado.
+2. **Dado** um payload válido, antifraude aprovando e `balances-api` retornando `400` `ERR0003` com `insuficient balance`, **Quando** processado, **Então** a resposta é HTTP `200` com `{"is_approved":false,"response_code":"51","merchant_denial_code":"02"}`, a decisão é persistida e nenhum evento SNS é publicado.
 
-### US4 — Rejeição de duplicata (Prioridade: P2)
+### US4 — Duplicidade por `id` Pismo (Prioridade: P1)
 
-Como bandeira, quero que uma requisição repetida seja rejeitada sem repetir efeitos.
+Como operador do serviço, quero que qualquer `id` Pismo já processado seja rejeitado como duplicidade sem repetir efeitos.
 
-**Por que esta prioridade**: evita duplicidade de autorizações e eventos para a mesma transação.
+**Por que esta prioridade**: evita bloqueios, registros e eventos duplicados.
 
-**Teste independente**: enviar duas vezes dados que produzam os mesmos 9 campos canônicos do UUIDv5 e verificar o cálculo determinístico do `authorization_id`.
-
-**Cenários de aceitação**:
-
-1. **Dado** que já existe autorização com o mesmo `authorization_id` UUIDv5 (mesmos `mti`, `processing_code`, `transaction_amount`, `transmission_date_time`, `stan`, `card_sequence_number`, `terminal_id`, `merchant_id` e `rrn`), **Quando** uma nova requisição chega, **Então** o sistema responde HTTP `201` com `mti` de resposta derivado, `response_code` `94` e sem `authorization_id_response`, sem chamar os serviços externos, sem gravar nova autorização e sem publicar evento.
-2. **Dado** que a checagem prévia não encontrou o `authorization_id`, mas o insert falha por conflito do índice único (MySQL `1062`), **Quando** a transação é revertida, **Então** a resposta é HTTP `201` com `mti` de resposta derivado, `response_code` `94` e sem evento publicado.
-3. **Dado** duas requisições com os mesmos 9 campos canônicos, **Quando** o UUIDv5 é recalculado, **Então** o `authorization_id` é idêntico; alterar qualquer um dos 9 campos gera outro UUID.
-
-### US5 — Falhas técnicas em serviços externos (Prioridade: P1)
-
-Como operador do serviço, quero que falhas técnicas externas não deixem efeitos parciais.
-
-**Por que esta prioridade**: garante consistência entre resposta, persistência e evento.
-
-**Teste independente**: fakes/mocks simulando timeout, indisponibilidade e resposta inválida em cada serviço externo.
+**Teste independente**: enviar o mesmo `id` de uma aprovação e de uma recusa já persistidas e verificar que não há integrações, novo registro ou evento.
 
 **Cenários de aceitação**:
 
-1. **Dado** um timeout em serviço externo, **Quando** a autorização é processada, **Então** o sistema responde HTTP `504`, sem gravar autorização e sem publicar evento.
-2. **Dado** um serviço externo indisponível, **Quando** a autorização é processada, **Então** o sistema responde HTTP `503`, sem gravar autorização e sem publicar evento.
-3. **Dado** uma resposta inválida de serviço externo, **Quando** a autorização é processada, **Então** o sistema responde HTTP `502`, sem gravar autorização e sem publicar evento.
+1. **Dado** que já existe decisão aprovada ou recusada (antifraude/saldo) com o mesmo `id` Pismo, **Quando** uma nova requisição chega, **Então** o sistema responde HTTP `200` com `{"is_approved":false,"response_code":"94","merchant_denial_code":"03"}`, sem chamar antifraude/`balances-api`, sem inserir novo registro e sem publicar SNS.
+2. **Dado** que a checagem prévia não encontrou o `id`, mas o insert falha por conflito do índice único (MySQL `1062`), **Quando** a transação é revertida, **Então** a resposta é HTTP `200` com `94/03` e sem evento publicado.
 
-### US6 — Limite total de 2 segundos (Prioridade: P1)
+### US5 — Validação 400 e falhas técnicas 5xx sem persistência/SNS (Prioridade: P1)
 
-Como bandeira, quero que a autorização seja concluída em até 2 segundos e, se isso não ocorrer, receber timeout para responder ao cliente por conta própria.
+Como operador do serviço, quero que payloads inválidos e falhas técnicas não deixem decisões persistidas nem eventos publicados.
 
-**Por que esta prioridade**: o tempo de resposta é requisito não funcional obrigatório do fluxo de autorização.
+**Por que esta prioridade**: garante consistência entre resposta, banco e SNS.
 
-**Teste independente**: fakes/mocks com atraso controlado abaixo e acima de 2 segundos, medindo o tempo total da requisição.
-
-**Cenários de aceitação**:
-
-1. **Dado** um processamento que conclui todas as etapas em até 2 segundos, **Quando** a autorização é processada, **Então** a resposta é enviada dentro do limite de 2 segundos.
-2. **Dado** um processamento que excede o limite total de 2 segundos (ex.: chamada externa lenta), **Quando** o limite é atingido, **Então** o `authorizer-api` responde HTTP `504` à bandeira, interrompe/cancela o processamento sem gravar autorização nem publicar evento, e a bandeira responde ao cliente por conta própria.
-
-### US7 — `authorization_id` UUIDv5 determinístico (Prioridade: P1)
-
-Como operador do serviço, quero que a unicidade da autorização seja representada por um UUIDv5 determinístico calculado a partir dos dados da transação, substituindo a struct `DuplicateKey` e a chave composta.
-
-**Por que esta prioridade**: elimina a chave composta e torna a detecção de duplicidade determinística e única por `authorization_id`.
-
-**Teste independente**: calcular o UUIDv5 com o namespace fixo e o JSON canônico de 9 campos, enviar a mesma combinação duas vezes e verificar persistência, evento e resposta `201`/`94`.
+**Teste independente**: fakes/mocks simulando payload inválido, timeout, indisponibilidade, resposta inválida e falha interna; verificar status, corpo, banco e SNS.
 
 **Cenários de aceitação**:
 
-1. **Dado** um payload válido, **Quando** o `authorization_id` UUIDv5 é calculado, **Então** ele usa o namespace `fb28686a-3a0a-54e7-99e6-4ae20c3bce32` e o JSON canônico compacto dos 9 campos na ordem definida, é persistido em `authorizations.authorization_id` com índice `UNIQUE` e enviado em `event_data.authorization_id`; a resposta HTTP não contém `authorization_id`.
-2. **Dado** que apenas `pan` ou outros campos fora dos 9 canônicos mudam, mas os 9 campos do UUIDv5 são iguais, **Quando** a requisição é processada, **Então** o `authorization_id` é o mesmo e a requisição é tratada como duplicata (`201`/`94`).
-3. **Dado** que qualquer um dos 9 campos canônicos muda, **Quando** o UUIDv5 é recalculado, **Então** o `authorization_id` é diferente e a requisição não é considerada duplicata.
+1. **Dado** um payload inválido, **Quando** a requisição chega, **Então** responde HTTP `400` com `{"error":"invalid payload"}` ou `{"error":"validation failed: <campo>"}`, sem persistência, sem integrações e sem evento.
+2. **Dado** timeout/limite total de 2 segundos, serviço externo indisponível, resposta inválida de serviço externo ou falha interna, **Quando** o processamento falha, **Então** responde respectivamente HTTP `504`/`503`/`502`/`500` com `{"error":"..."}`, sem persistir decisão e sem publicar evento.
 
-### US8 — MTI de resposta e fluxo único de autorização (Prioridade: P1)
+### US6 — Schema completo, evento com todos os campos e breaking change documentado (Prioridade: P2)
 
-Como bandeira, quero receber o MTI de resposta derivado do meu MTI de requisição e que todo MTI aceito siga o mesmo fluxo de autorização, sem tratamento de reversão nesta API.
+Como operador do serviço, quero que a persistência, o evento e a documentação reflitam todos os campos Pismo e a substituição do contrato legado.
 
-**Por que esta prioridade**: alinha a resposta ao padrão ISO 8583 e remove do `authorizer-api` a responsabilidade de reversão.
+**Por que esta prioridade**: garante rastreabilidade completa e evita clientes usando o contrato antigo.
 
-**Teste independente**: payloads válidos com `mti` `0100`, `0200`, `0400` e `0100`/`200000`, verificando `mti` de resposta e ordem das integrações; payload com `mti` fora de `^0[0-9]{3}$`.
+**Teste independente**: inspecionar `scripts/sql/init.sql`, `api/openapi.yaml`, evento SNS e documentação; enviar requisição legada e verificar rejeição `400`.
 
 **Cenários de aceitação**:
 
-1. **Dado** um `mti` de requisição começando por `0` (`0100`, `0200`, `0400`), **Quando** a resposta HTTP é `201` (aprovação, recusa ou duplicidade), **Então** o campo `mti` da resposta é `1` + os 3 últimos dígitos (`0110`, `0210`, `0410`); respostas de erro `400`/`502`/`503`/`504`/`500` não incluem `mti`.
-2. **Dado** um payload válido com `mti=0400`, **Quando** processado, **Então** ele segue o fluxo padrão de autorização (PIN → antifraude → `card-api` → `balances-api` com bloqueio), sem busca de autorização original, sem estorno e sem branch de reversão; se aprovado, persiste com `mti=0400`, publica evento com `event_data.mti=0400` e responde `201`/`00` com `mti="0410"`.
-3. **Dado** um payload válido com `mti=0100` e `processing_code=200000` (merchant return), **Quando** processado, **Então** ele segue o mesmo fluxo padrão, sem tratamento especial.
-4. **Dado** `mti` fora de `^0[0-9]{3}$` (ex.: `1100`), **Quando** a requisição chega, **Então** o sistema responde HTTP `400` com `{"error":"validation failed: mti"}`.
+1. **Dado** o schema de `authorizations`, **Quando** consultado, **Então** contém colunas explícitas para os campos escalares Pismo, colunas JSON para objetos/listas, os três campos essenciais de resposta, `authorization_id` único, `created_at` e nenhuma das 20 colunas legadas.
+2. **Dado** uma aprovação, **Quando** o evento SNS é inspecionado, **Então** `event_type` é `authorization.approved` e `event_data` contém todos os campos de request Pismo, os três campos de resposta, `created_at`, `x_cid` e `x_tenant`.
+3. **Dado** um payload do contrato legado de 20 campos, **Quando** enviado ao endpoint, **Então** é rejeitado com HTTP `400`; OpenAPI, mocks, README, platform/AGENTS e demais documentos descrevem o novo contrato Pismo e a remoção de PIN/`card-api`.
 
 ## Decisões Complementares (sdd-plan)
 
@@ -384,6 +415,28 @@ Como bandeira, quero receber o MTI de resposta derivado do meu MTI de requisiç�
 | DC30 | Remoção da reversão: todo MTI aceito (incluindo `0400` e `0100`/`200000`) é tratado de forma independente no fluxo padrão de autorização (PIN → antifraude → `card-api` → `balances-api` com bloqueio `available` DEBIT/`blocked` CREDIT → persistência → evento → resposta). São removidos do `authorizer-api` `IsReversal`, `OriginalKey`, a busca da autorização original `0100`, `BalanceBlockRequest.Reversal`, os impactos de estorno no cliente `balancesapi` e a documentação/testes de reversão; a reversão futura será tratada por um worker consumidor do evento. | Confirmado pelo usuário (revisão UUIDv5/MTI 2026-12-29, Rodada 2) |
 | DC31 | Duplicidade mantém o contrato `201`/`94`: se o `authorization_id` UUIDv5 já existir na checagem prévia ou se o insert falhar por conflito do índice único (MySQL `1062`), a resposta é HTTP `201` com `mti` de resposta derivado, `response_code` `94` e sem `authorization_id_response`, sem chamar integrações, sem persistir e sem publicar evento; recusas não persistidas podem ser reenviadas. | Confirmado pelo usuário (revisão UUIDv5/MTI 2026-12-29, Rodadas 1 e 2) |
 | DC32 | Atualização de documentação e infraestrutura na mesma alteração: `docs/specs/001-autorizacao-de-transacao/{spec.md,plan.md,tasks.md}`, `docs/specs/README.md`, `docs/specs/platform.md`, `api/openapi.yaml`, `scripts/docker/mockserver/expectations.json`, `README.md`, `AGENTS.md`, DDL e testes; nenhuma nova variável de ambiente (namespace do UUIDv5 é constante no domínio). | Derivado da revisão UUIDv5/MTI 2026-12-29 + `docs/specs/platform.md` |
+
+| DC33 | Contrato de `POST /v1/authorizations` substituído pelo webhook Zero Balance Pismo (envelope `{id, entity, fields, card_metadata}` com todos os campos de request); resposta apenas essencial; HTTP `200` para negócio; sem PIN/`card-api`. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 1–3) |
+| DC34 | Fluxo antifraude → `balances-api`; antifraude recebe todos os dados da request Pismo e mantém resposta `{approved:bool}` (serviço fictício); `balances-api` usa `account_id` Pismo stringificado, `processing_code` do payload, `org_id`=`x-tenant` e bloqueia `amount_settlement` decimal 2 casas; adaptação do `balances-api` é dependência externa. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2, 3 e 5) |
+| DC35 | O `id` do envelope Pismo é o `authorization_id` único; qualquer decisão anterior com o mesmo `id` é duplicidade `200/94/03` sem efeitos; todas as decisões de negócio são persistidas e o SNS publica somente aprovações (`authorization.approved`). | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2, 3 e 4) |
+| DC36 | Resposta essencial: aprovação `true/00` sem `merchant_denial_code`; antifraude `false/05/03`; saldo `false/51/02`; duplicidade `false/94/03`; erros mantêm `{"error":"..."}`; sem `mti`/`authorization_id_response`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+| DC37 | Schema de `authorizations` substituído na mesma tabela: remove 20 colunas legadas; colunas explícitas para escalares Pismo, JSON para objetos/listas, três campos de resposta e `created_at`; `authorization_id` único; sem migração; atualizar `scripts/sql/init.sql` e ConfigMap de schema. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 4) |
+| DC38 | Validação segue `Req` `Y`/`N`/`C`, rejeita desconhecidos no envelope/`fields`, aceita variações equivalentes do sample (ex.: `processing_code` `"00"`/6 dígitos, `cardholder_postal_code` string/número, `network_score` string/número, `entry_mode` opcional); `card_metadata` no nível raiz é objeto JSON livre. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 4) + documentação Pismo |
+| DC39 | `x-cid` é propagado e devolvido no header da resposta; quando ausente, é gerado UUID, usado como correlação e devolvido; deadline total de 2s, timeouts configuráveis e logs sem body/dados sensíveis preservados. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 5) + decisões anteriores |
+| DC40 | Evento SNS `authorization.approved` somente para aprovações, com `event_data` contendo todos os campos de request Pismo, os três campos essenciais de resposta, `created_at`, `x_cid` e `x_tenant`; publisher não loga payload. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 1, 3 e 5) |
+| DC41 | Atualizar na mesma alteração OpenAPI, MockServer, README, AGENTS, platform, docs da spec, DDL, ConfigMap, `.env.example`, compose e testes; remover configuração/mocks de PIN e `card-api`; breaking change sem compatibilidade com o payload legado. | Derivado de `docs/specs/platform.md` + revisão 2026-12-30 |
+| DC42 | Manter ID/slug `001-autorizacao-de-transacao` e revisar a spec 001 existente no lugar, sem criar `002`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+
+> **Revisão 2026-12-30 (webhook Zero Balance Pismo):** as decisões DC1–DC32 permanecem como histórico. Foram alteradas ou revogadas por esta revisão as decisões sobre o contrato legado de 20 campos, PIN, `card-api`, UUIDv5, `mti` de resposta, HTTP `201`, resposta com `authorization_id_response`/`mti`, persistência apenas de aprovadas, chave composta/UUIDv5, validação legada, schema antigo, evento SNS antigo e mapeamentos de recusa antigos. As decisões vigentes são DC33–DC42 e D41–D56.
+
+### Decisões Complementares (sdd-plan — 2026-12-30)
+
+| # | Data | Pergunta | Decisão do usuário |
+|---|---|---|---|
+| DC43 | 2026-12-30 | A tabela Pismo define `transaction_timestamp` como `yyyy-MM-ddThh:mm:ss`, mas o sample oficial usa espaço (`"2019-05-09 15:52:00"`). Como validar? | Aceitar tanto `yyyy-MM-ddThh:mm:ss` quanto a variação do sample `yyyy-MM-dd hh:mm:ss`, sem TZ. |
+| DC44 | 2026-12-30 | No `event_data` de aprovação, como representar `merchant_denial_code`, que é omitido na resposta HTTP de aprovação? | Omitir o campo `merchant_denial_code` quando vazio (mesmo comportamento da resposta HTTP); `is_approved` e `response_code` permanecem presentes. |
+| DC45 | 2026-12-30 | O request Pismo tem `fields.response_code` e a decisão também tem `response_code`. Qual nome usar na coluna do request em `authorizations`? | Usar `network_response_code` para o campo do request Pismo; `response_code` fica reservada para a decisão persistida. |
+| DC46 | 2026-12-30 | Como persistir `amount_transaction`, `amount_local` e `amount_settlement`? | Persistir em `DECIMAL(18,2)` (unidades maiores com 2 casas), convertendo no domínio via `shopspring/decimal`. |
 
 ## Perguntas e Respostas do Planejamento (sdd-plan)
 
@@ -462,6 +515,25 @@ Como bandeira, quero receber o MTI de resposta derivado do meu MTI de requisiç�
 | D39 | O `rrn` continua obrigatório (12 alfanuméricos) e participa do UUIDv5 junto com `stan` e os outros 7 campos; `stan` e `rrn` não são removidos do contrato. | Confirmado pelo usuário (revisão UUIDv5/MTI 2026-12-29, Rodada 1) |
 | D40 | DDL em `scripts/sql/init.sql` (sem ferramenta de migração): adicionar `authorization_id CHAR(36) NOT NULL` com `UNIQUE`, remover a unique key composta `(rrn, stan, terminal_id, merchant_id, mti)` e manter `id BIGINT AUTO_INCREMENT PRIMARY KEY`. | Confirmado pelo usuário (revisão UUIDv5/MTI 2026-12-29, Rodada 3) |
 
+| D41 | O ator principal passa a ser a Pismo, enviando o webhook Zero Balance; o contrato legado de bandeira é substituído. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 1) |
+| D42 | `POST /v1/authorizations` mantém a rota, mas o contrato é substituído pelo Pismo Zero Balance (breaking change), com resposta apenas essencial e HTTP `200` para negócio. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 1–3) |
+| D43 | Remover autenticação de PIN e `card-api`; manter antifraude e `balances-api` no fluxo interno usando os dados do payload Pismo. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 5) |
+| D44 | O antifraude é fictício; o `authorizer-api` envia todos os dados da request Pismo (envelope completo) ao antifraude e mantém a resposta `{approved:bool}`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 5; altera a resposta da Rodada 4 sobre contrato legado) |
+| D45 | O `id` do envelope Pismo é o `authorization_id` único; qualquer decisão anterior (aprovada ou recusada) com o mesmo `id` é duplicidade `200/94/03`, sem integrações, novo registro ou evento. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 4) |
+| D46 | Todas as decisões de negócio são persistidas em `authorizations`; apenas aprovações são publicadas no SNS (`authorization.approved`); recusas de antifraude/saldo são persistidas sem SNS. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+| D47 | Resposta essencial: aprovação `is_approved:true,response_code:"00"` sem `merchant_denial_code`; antifraude `false/05/03`; saldo `false/51/02`; duplicidade `false/94/03`; erros `400`/`5xx` mantêm `{"error":"..."}`. Sem `mti`/`authorization_id_response`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+| D48 | No `balances-api`, bloquear `amount_settlement` convertido para decimal com 2 casas (unidades maiores), usando `account_id` Pismo stringificado, `processing_code` do payload, `org_id`=`x-tenant`, `correlation_id` UUID e impactos `available` DEBIT/`blocked` CREDIT. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 3) |
+| D49 | O `balances-api` será adaptado em outro repositório para aceitar o `account_id` inteiro da Pismo; esta revisão registra a dependência e envia o valor stringificado. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+| D50 | Validação segue `Req` `Y`/`N`/`C` da documentação, rejeita desconhecidos no envelope/`fields` e aceita variações equivalentes do sample nos casos contraditórios (`processing_code` `"00"` ou 6 dígitos; `entry_mode` opcional; `cardholder_postal_code`/`network_score` string ou número). | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 4) |
+| D51 | O envelope aceita `card_metadata` no nível raiz conforme o sample, como objeto JSON livre contendo chaves arbitrárias e os blocos condicionais conhecidos (`account_owner_data`, `additional_service_result_data`, `additional_service_request_data`). | Confirmado pelo usuário (revisão 2026-12-30, Rodada 4) |
+| D52 | O schema de `authorizations` é substituído na mesma tabela: remove as 20 colunas legadas; campos escalares Pismo em colunas explícitas, objetos/listas em JSON, três campos de resposta e `created_at`; `authorization_id` único; sem migração de dados legados; atualizar `scripts/sql/init.sql` e ConfigMap de schema. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 4) |
+| D53 | `x-cid` recebido é propagado e devolvido no header da resposta; ausente, é gerado um UUID, usado como correlação e devolvido no header. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 5) |
+| D54 | O evento SNS `authorization.approved` contém todos os campos de request Pismo, os três campos essenciais de resposta, `created_at`, `x_cid` e `x_tenant`, e é publicado somente para aprovações. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 1, 3 e 5) |
+| D55 | Critérios de aceite preliminares US1–US6 confirmados: US1–US5 prioridade P1 e US6 prioridade P2. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 5) |
+| D56 | Revisar a spec `001-autorizacao-de-transacao` existente no lugar, sem criar a spec `002`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+
+> **Revisão 2026-12-30 (webhook Zero Balance Pismo):** as decisões D1–D40 permanecem como histórico. Foram alteradas ou revogadas por esta revisão as decisões sobre o contrato legado de 20 campos, PIN, `card-api`, UUIDv5, `mti` de resposta, HTTP `201`, resposta com `authorization_id_response`/`mti`, persistência apenas de aprovadas, chave composta/UUIDv5, validação legada, schema antigo, evento SNS antigo e mapeamentos de recusa antigos. As decisões vigentes são D41–D56 e DC33–DC42.
+
 ## Perguntas e Respostas do Refinamento
 
 | Rodada | Pergunta | Resposta do usuário |
@@ -511,23 +583,66 @@ Como bandeira, quero receber o MTI de resposta derivado do meu MTI de requisiç�
 | Revisão UUIDv5/MTI 3 | Como tratar requisições cujo `mti` não começa com `0`? | Restringir a validação a `^0[0-9]{3}$`; responder com `1` + os 3 últimos dígitos; demais MTIs retornam `400 validation failed: mti` |
 | Revisão UUIDv5/MTI 3 | No evento SNS, qual valor deve ir em `event_data.mti`? | O `mti` do request (ex.: `0100`); apenas a resposta HTTP leva o `mti` de resposta derivado (ex.: `0110`) |
 
+| Revisão Zero Balance 1 | Como o contrato Pismo Zero Balance deve entrar no `authorizer-api`? | Substituir o contrato atual de `POST /v1/authorizations` (breaking change) |
+| Revisão Zero Balance 1 | Manter o fluxo atual ou usar fluxo baseado no payload Pismo? | Fluxo baseado no payload Pismo |
+| Revisão Zero Balance 1 | O que deve constar na resposta HTTP do webhook? | Somente essenciais (`is_approved`, `response_code`, `merchant_denial_code`) |
+| Revisão Zero Balance 1 | Os novos campos devem impactar persistência MySQL e evento SNS? | HTTP + MySQL + SNS |
+| Revisão Zero Balance 2 | Quais integrações externas permanecem no fluxo? | Antifraude + `balances-api` (remover pinauth e `card-api`) |
+| Revisão Zero Balance 2 | Qual identificador técnico/chave de duplicidade? | Usar o `id` da Pismo |
+| Revisão Zero Balance 2 | Como persistir todos os campos no MySQL? | Colunas explícitas (nullable para opcionais; JSON para objetos/listas) |
+| Revisão Zero Balance 2 | Como validar o request Pismo? | Seguir `Required` da doc (`Y`/`N`/`C`), rejeitando campos desconhecidos |
+| Revisão Zero Balance 2 | Qual contrato HTTP para o webhook? | HTTP `200` para aprovação e recusas de negócio |
+| Revisão Zero Balance 3 | ID/slug e escopo da spec? | Revisar a 001 existente (não criar 002) |
+| Revisão Zero Balance 3 | `account_id` inteiro Pismo vs UUID do `balances-api`? | Adaptar `balances-api` em outro repo; `authorizer-api` envia `account_id` stringificado |
+| Revisão Zero Balance 3 | Qual valor alimenta o bloqueio no `balances-api`? | `amount_settlement` sempre, em unidades maiores, decimal com 2 casas |
+| Revisão Zero Balance 3 | Mapeamento da resposta essencial e erros? | Causas atuais: `00` approve, `05/03` antifraude, `51/02` saldo, `94/03` duplicidade; erros `{error}` |
+| Revisão Zero Balance 3 | Persistência/publicação de recusas de negócio? | Persistir todas as decisões; publicar SNS só aprovações |
+| Revisão Zero Balance 4 | Divergências entre tabela, descrição e sample? | Aceitar variações do sample; exigir `Y`; rejeitar desconhecidos; `C` só quando condição ocorrer |
+| Revisão Zero Balance 4 | Duplicidade com recusas persistidas? | Qualquer decisão anterior é duplicidade `200/94/03` sem efeitos |
+| Revisão Zero Balance 4 | Contrato do antifraude? | Mapear para contrato legado (resposta alterada na Rodada 5) |
+| Revisão Zero Balance 4 | Schema/migração MySQL? | Substituir colunas na mesma tabela; sem migração de dados legados |
+| Revisão Zero Balance 4 | Estrutura de `card_metadata`? | Envelope do sample (`card_metadata` na raiz) |
+| Revisão Zero Balance 5 | Mapeamento do antifraude? | O serviço é fictício; recomendo passar todos os dados da request (altera a resposta da Rodada 4) |
+| Revisão Zero Balance 5 | Comportamento do `x-cid`? | Gerar UUID quando ausente, usar como correlação e devolver no header da resposta; propagar o recebido |
+| Revisão Zero Balance 5 | Critérios de aceite preliminares? | Confirmar US1–US6 (US1–US5 P1, US6 P2) |
+
+> **Revisão 2026-12-30 (webhook Zero Balance Pismo):** as linhas anteriores permanecem como histórico das rodadas originais, MTI e UUIDv5/MTI. As decisões vigentes desta revisão estão em D41–D56, DC33–DC42 e nas linhas "Revisão Zero Balance" acima.
+
+### Perguntas e Respostas do Planejamento (sdd-plan — 2026-12-30)
+
+| Rodada | Pergunta | Resposta do usuário |
+|---|---|---|
+| Planejamento Zero Balance 1 | `transaction_timestamp`: aceitar `T` e espaço do sample? | Aceitar `yyyy-MM-ddThh:mm:ss` e `yyyy-MM-dd hh:mm:ss`, sem TZ (DC43) |
+| Planejamento Zero Balance 1 | `merchant_denial_code` no `event_data` de aprovação? | Omitir o campo quando vazio (DC44) |
+| Planejamento Zero Balance 1 | Nome da coluna do `fields.response_code` Pismo? | `network_response_code` (DC45) |
+| Planejamento Zero Balance 1 | Tipo SQL dos valores monetários? | `DECIMAL(18,2)` (DC46) |
+
 ## Premissas e Dependências
 
-- A história original está em `docs/stories/001-autorizacao-de-transacao.md`.
-- Os serviços de autenticação, antifraude, `card-api` e `balances-api` já existem fora deste repositório e serão chamados por HTTP/JSON; os contratos detalhados estão na spec (`sdd-plan`/DC2–DC8).
-- O MySQL, o SNS (`authorizer-api-sns-topic`) e o gateway de auth (`x-tenant`/`x-caller`) já fazem parte da plataforma do projeto (`docs/specs/platform.md`).
-- O projeto segue os princípios de `docs/specs/constitution.md` (hexagonal, observabilidade, efeitos colaterais ordenados, `shopspring/decimal`).
-- O `authorization_id` UUIDv5 é calculado no domínio com `github.com/google/uuid`, já presente no projeto; o namespace é constante no código, sem nova variável de ambiente. O `authorization_id_response` continua sendo gerado com `crypto/rand` (6 caracteres `[A-Z0-9]`).
-- A reversão `0400` e seu worker consumidor do evento estão fora do escopo desta API; o `authorizer-api` apenas publica o evento `authorization.approved` com `authorization_id` e `mti` do request.
-- A duplicidade permanece sem idempotência: `authorization_id` já existente resulta em `201`/`94`, sem chamadas, persistência ou evento.
-- Duração default dos timeouts por chamada e nomes das variáveis de ambiente das integrações estão registrados em DC13; o deadline total de 2 segundos da requisição é requisito confirmado.
+- A história original está preservada em `docs/stories/001-autorizacao-de-transacao.md`; esta revisão de 2026-12-30 atualiza a mesma spec `001-autorizacao-de-transacao` no lugar, sem criar `002`.
+- A documentação de referência é a seção **Zero balance validations webhook** da Pismo em `https://developers.pismo.io/pismo-docs/docs/client-webhooks-for-card-transaction-authorization` e o sample básico informado pelo usuário; campos de request e regras `Y`/`N`/`C` vêm dessa documentação.
+- O serviço de antifraude é fictício/ainda não existe no portfólio; o contrato desta revisão envia todos os dados da request Pismo ao endpoint existente `POST {ANTIFRAUD_URL}/v1/fraud-evaluations` e espera `{approved: bool}`, sendo mockado nos testes.
+- O `balances-api` existe e mantém o contrato `POST /v1/balances/accounts/entries`; a adaptação para aceitar o `account_id` inteiro da Pismo como string é dependência externa em outro repositório, conforme confirmado pelo usuário.
+- O MySQL, o SNS (`authorizer-api-sns-topic`) e o gateway de auth (`x-tenant`/`x-caller`) já fazem parte da plataforma (`docs/specs/platform.md`); o projeto segue `docs/specs/constitution.md` (hexagonal, observabilidade, efeitos colaterais ordenados, `shopspring/decimal`).
+- O deadline total de 2 segundos, os timeouts configuráveis por chamada, o limite de corpo de 1 MiB e o padrão de erros `{"error":"..."}` foram preservados das decisões anteriores da spec 001; a revisão altera apenas o que foi confirmado nas rodadas de 2026-12-30.
+- Não há ferramenta de migração no projeto: o schema é substituído em `scripts/sql/init.sql` e o ConfigMap de schema em `scripts/k8s/`, se existir, deve ser alinhado; um volume MySQL local antigo precisa ser recriado.
 
 ## Pendências em Aberto
 
-Todas as pendências do refinamento foram resolvidas nas rodadas do `sdd-plan` e registradas em **Decisões Complementares (sdd-plan)** (DC1–DC32) e em **Decisões Confirmadas** (D1–D40). A revisão de 2026-12-29 (UUIDv5, `mti` de resposta e remoção da reversão) está registrada em DC26–DC32 e D34–D40, com as decisões anteriores alteradas/revogadas preservando o rastro. A revisão das specs em 2026-12-29 não gerou novas perguntas nem decisões complementares; não há pendência bloqueante para a implementação.
+Nenhuma pendência bloqueante de requisitos. Há uma dependência externa registrada: o `balances-api` precisa aceitar o `account_id` Pismo inteiro como string em mudança separada em outro repositório; o `plan.md` documenta o contrato esperado dessa chamada e não bloqueia a especificação do `authorizer-api`. As decisões históricas D1–D40 e DC1–DC32 permanecem no arquivo como rastro; as decisões vigentes desta revisão são D41–D56, DC33–DC42 e as decisões complementares do planejamento DC43–DC46.
+
+## Referências
+
+- `docs/specs/constitution.md`
+- `docs/specs/platform.md`
+- `docs/stories/001-autorizacao-de-transacao.md`
+- `docs/specs/001-autorizacao-de-transacao/spec.md`, `plan.md`, `tasks.md` (spec 001 existente a ser revisada pelo `sdd-plan`)
+- `https://developers.pismo.io/pismo-docs/docs/client-webhooks-for-card-transaction-authorization` — seção **Zero balance validations webhook**
+- `AGENTS.md`, `README.md`, `api/openapi.yaml`, `scripts/sql/init.sql`, `scripts/docker/mockserver/expectations.json`
+- `../balances-api/api/openapi.yaml` (contrato atual do `balances-api`, dependência externa do `account_id` Pismo)
 
 ## Próximo Passo
 
-Executar a skill `sdd-implement` apontando para `docs/specs/001-autorizacao-de-transacao/` (spec/plan/tasks revisados em 2026-12-29: UUIDv5, `mti` de resposta e remoção da reversão `0400`).
+Executar a skill `sdd-plan` com entrada `docs/plan/001-autorizacao-de-transacao/refinement.md` para revisar `docs/specs/001-autorizacao-de-transacao/{spec.md,plan.md,tasks.md}` com o contrato do webhook Zero Balance Pismo (revisão de 2026-12-30). Não executar `sdd-implement` automaticamente.
 
 > Este arquivo permanece em `docs/plan/001-autorizacao-de-transacao/refinement.md` até a conclusão do `sdd-implement`; a exclusão só acontece após a implementação, mediante solicitação/confirmação do usuário.

@@ -14,47 +14,44 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func sampleAuth() domain.Authorization {
-	return domain.Authorization{
-		MTI:                      "0100",
-		PAN:                      "4111111111111111",
-		ProcessingCode:           "003000",
-		TransactionAmount:        1234,
-		CurrencyCode:             "986",
-		MCC:                      "5411",
-		MerchantID:               "MERCHANT0000001",
-		TerminalID:               "TERM0001",
-		CardAcceptorNameLocation: "LOJA EXEMPLO SAO PAULO BR",
-		RRN:                      "123456789012",
-		STAN:                     "000123",
-		TransmissionDateTime:     "1227120000",
-		LocalTimeDate:            "1200001227",
-		POSEntryMode:             "051",
-		POSConditionCode:         "00",
-		CardSequenceNumber:       "001",
-	}
+const sampleRequestJSON = `{
+  "id": "1111",
+  "entity": "transaction",
+  "fields": {
+    "mti": "0100",
+    "card_id": 1234,
+    "account_id": 5678,
+    "amount_local": 10,
+    "amount_settlement": 10.5,
+    "transaction_timestamp": "2019-05-09 15:52:00",
+    "processing_code": "00",
+    "currency": "986",
+    "cardholder_postal_code": 12345,
+    "authorization_code": "ABCD12",
+    "response_code": "00",
+    "original_network_data": {},
+    "cardholder_street_number": 999,
+    "cardholder_street_address": "Production St."
+  },
+  "card_metadata": {
+    "arbitrary": {"nested": true},
+    "additional_service_request_data": {"account_name_request": "I"},
+    "account_owner_data": [{
+      "account_owner_type": "PRIMARY_OWNER",
+      "additional_service_result_data": {"account_name_request_result": "NAME_MATCH_PERFORMED"}
+    }]
+  }
+}`
+
+func sampleRequest(t *testing.T) domain.PismoRequest {
+	t.Helper()
+	var req domain.PismoRequest
+	require.NoError(t, json.Unmarshal([]byte(sampleRequestJSON), &req))
+	require.NoError(t, req.Validate())
+	return req
 }
 
 var sampleMeta = ports.RequestMetadata{CID: "cid-2", Tenant: "TN-12345678"}
-
-type fraudBody struct {
-	MTI                      string `json:"mti"`
-	PAN                      string `json:"pan"`
-	ProcessingCode           string `json:"processing_code"`
-	TransactionAmount        int64  `json:"transaction_amount"`
-	CurrencyCode             string `json:"currency_code"`
-	MCC                      string `json:"mcc"`
-	MerchantID               string `json:"merchant_id"`
-	TerminalID               string `json:"terminal_id"`
-	CardAcceptorNameLocation string `json:"card_acceptor_name_location"`
-	RRN                      string `json:"rrn"`
-	STAN                     string `json:"stan"`
-	TransmissionDateTime     string `json:"transmission_date_time"`
-	LocalTimeDate            string `json:"local_time_date"`
-	POSEntryMode             string `json:"pos_entry_mode"`
-	POSConditionCode         string `json:"pos_condition_code"`
-	CardSequenceNumber       string `json:"card_sequence_number"`
-}
 
 func TestEvaluateFraud(t *testing.T) {
 	tests := []struct {
@@ -68,7 +65,7 @@ func TestEvaluateFraud(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var got fraudBody
+			var got map[string]json.RawMessage
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, http.MethodPost, r.Method)
 				assert.Equal(t, "/v1/fraud-evaluations", r.URL.Path)
@@ -82,51 +79,26 @@ func TestEvaluateFraud(t *testing.T) {
 			defer srv.Close()
 
 			client := New(srv.URL, time.Second)
+			req := sampleRequest(t)
 
-			approved, err := client.EvaluateFraud(context.Background(), sampleAuth(), sampleMeta)
+			approved, err := client.EvaluateFraud(context.Background(), req, sampleMeta)
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.approved, approved)
-			assert.Equal(t, fraudBody{
-				MTI:                      "0100",
-				PAN:                      "4111111111111111",
-				ProcessingCode:           "003000",
-				TransactionAmount:        1234,
-				CurrencyCode:             "986",
-				MCC:                      "5411",
-				MerchantID:               "MERCHANT0000001",
-				TerminalID:               "TERM0001",
-				CardAcceptorNameLocation: "LOJA EXEMPLO SAO PAULO BR",
-				RRN:                      "123456789012",
-				STAN:                     "000123",
-				TransmissionDateTime:     "1227120000",
-				LocalTimeDate:            "1200001227",
-				POSEntryMode:             "051",
-				POSConditionCode:         "00",
-				CardSequenceNumber:       "001",
-			}, got)
+			assert.Contains(t, got, "id")
+			assert.Contains(t, got, "entity")
+			assert.Contains(t, got, "fields")
+			assert.Contains(t, got, "card_metadata")
+			assert.JSONEq(t, `"1111"`, string(got["id"]))
+			assert.JSONEq(t, `"transaction"`, string(got["entity"]))
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(got["fields"], &fields))
+			assert.Equal(t, "0100", fields["mti"])
+			assert.Equal(t, float64(5678), fields["account_id"])
+			assert.Equal(t, "00", fields["response_code"])
+			assert.JSONEq(t, `{"arbitrary":{"nested":true},"additional_service_request_data":{"account_name_request":"I"},"account_owner_data":[{"account_owner_type":"PRIMARY_OWNER","additional_service_result_data":{"account_name_request_result":"NAME_MATCH_PERFORMED"}}]}`, string(got["card_metadata"]))
 		})
 	}
-}
-
-func TestEvaluateFraud_PropagatesMTI0400(t *testing.T) {
-	var got fraudBody
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"approved":true}`))
-	}))
-	defer srv.Close()
-
-	auth := sampleAuth()
-	auth.MTI = "0400"
-	client := New(srv.URL, time.Second)
-
-	approved, err := client.EvaluateFraud(context.Background(), auth, sampleMeta)
-
-	require.NoError(t, err)
-	assert.True(t, approved)
-	assert.Equal(t, "0400", got.MTI)
 }
 
 func TestEvaluateFraud_Errors(t *testing.T) {
@@ -164,7 +136,7 @@ func TestEvaluateFraud_Errors(t *testing.T) {
 
 			client := New(srv.URL, tt.timeout)
 
-			approved, err := client.EvaluateFraud(context.Background(), sampleAuth(), sampleMeta)
+			approved, err := client.EvaluateFraud(context.Background(), sampleRequest(t), sampleMeta)
 
 			require.Error(t, err)
 			assert.ErrorIs(t, err, tt.wantErr)

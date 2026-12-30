@@ -1,204 +1,506 @@
 package domain
 
 import (
-	"errors"
-	"regexp"
+	"encoding/json"
 	"strings"
 	"testing"
 
-	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func validInput() AuthorizationInput {
-	return AuthorizationInput{
-		MTI:                      "0100",
-		PAN:                      "4111111111111111",
-		ProcessingCode:           "003000",
-		TransactionAmount:        1234,
-		TransmissionDateTime:     "1227120000",
-		STAN:                     "000123",
-		LocalTimeDate:            "1200001227",
-		ExpirationDate:           "3012",
-		MCC:                      "5411",
-		POSEntryMode:             "051",
-		CardSequenceNumber:       "001",
-		POSConditionCode:         "00",
-		Track2Data:               "4111111111111111=30121010000000000000",
-		RRN:                      "123456789012",
-		TerminalID:               "TERM0001",
-		MerchantID:               "MERCHANT0000001",
-		CardAcceptorNameLocation: "LOJA EXEMPLO SAO PAULO BR",
-		CurrencyCode:             "986",
-		PinData:                  "ABCDEF0123456789",
-		ICCEMVSystemRelatedData:  "9F2608A1B2C3D4E5F607",
-	}
+const samplePismoJSON = `{
+  "id": "1111",
+  "entity": "transaction",
+  "fields": {
+    "mti": "0100",
+    "card_id": 1234,
+    "account_id": 1234,
+    "amount_transaction": 10,
+    "amount_local": 10,
+    "amount_settlement": 10,
+    "transaction_timestamp": "2019-05-09 15:52:00",
+    "processing_code": "00",
+    "payment_card_brand": "Mastercard",
+    "currency": "986",
+    "merchant_id_code": "687555537877464",
+    "merchant_name": "PISMO",
+    "merchant_city": "SAO PAULO",
+    "merchant_state_or_country_code": "BRA",
+    "merchant_terminal_id": "12300004",
+    "atc_chip": "43",
+    "atc_database": "[748,652,998]",
+    "cvv_data": "CVV_PRESENT",
+    "entry_mode": "string",
+    "mcc": "string",
+    "card_type": "PLASTIC",
+    "country_code": "076",
+    "chip_validation": true,
+    "postal_code": "31404",
+    "chip_cryptogram_information_data": "80",
+    "chip_transaction_date": "190425",
+    "chip_transaction_type": "string",
+    "chip_amount_authorized": "000000000010",
+    "chip_transaction_currency_code": "0076",
+    "chip_application_interchange_profile": "0076",
+    "chip_terminal_country_code": "076",
+    "chip_cardholder_verification_method": "420300",
+    "chip_terminal_capabilities": "E0F0C8",
+    "chip_amount_other": "string",
+    "chip_application_transaction_counter": "3900",
+    "cardholder_postal_code": 12345,
+    "transaction_type": "00",
+    "nsu": "15469",
+    "retrieval_reference_number": "5600001085571",
+    "authorization_code": "ABCD12",
+    "incoming_authorization_code": "ABCD12",
+    "response_code": "00",
+    "terminal_capability": "string",
+    "tvr": "0000248000",
+    "cvr": "0110A040002A00000000000000000000FF",
+    "number_of_installments": 3,
+    "network_score": "0",
+    "pos_postal_code": "22222222",
+    "acquirer_code": "string",
+    "denial_code": "CED",
+    "financial_network_code": "ABC",
+    "banknet_reference_number": "123456",
+    "original_network_data": {},
+    "cvv_presence": true,
+    "password_present": true,
+    "account_type": "30",
+    "validation_results": [
+      {
+        "name": "ARQC",
+        "status": "APPROVED",
+        "reason": "NO_CRYPTOGRAM",
+        "description": "No cryptogram present"
+      }
+    ],
+    "program_id": 0,
+    "token_id": 1234,
+    "wallet_id": "1234",
+    "cardholder_street_number": 999,
+    "cardholder_street_address": "Production St.",
+    "match_address": true,
+    "match_postal_code": true,
+    "no_address_data": false
+  },
+  "card_metadata": {
+    "olalongerkey1": "helloworld",
+    "olalongerkey2": {
+      "FgHiJ": "nestedValue2",
+      "aBcDe": "nestedValue1"
+    },
+    "account_owner_data": [
+      {
+        "account_owner_type": "PRIMARY_OWNER",
+        "account_owner_name_first": "FirstName",
+        "account_owner_name_middle": "MiddleName",
+        "account_owner_name_last": "LastName",
+        "additional_service_result_data": {
+          "account_name_request_result": "NAME_MATCH_PERFORMED",
+          "full_name_account_match_decision": "MATCH",
+          "last_name_account_match_decision": "MATCH",
+          "middle_name_account_match_decision": "MATCH",
+          "first_name_account_match_decision": "MATCH"
+        }
+      }
+    ],
+    "additional_service_request_data": {
+      "account_name_request": "I"
+    }
+  }
+}`
+
+func decodeRequest(t *testing.T, raw string) (PismoRequest, error) {
+	t.Helper()
+	var req PismoRequest
+	err := json.Unmarshal([]byte(raw), &req)
+	return req, err
 }
 
-func TestAuthorizationInputValidate(t *testing.T) {
-	require.NoError(t, validInput().Validate())
+func validRequest(t *testing.T) PismoRequest {
+	t.Helper()
+	req, err := decodeRequest(t, samplePismoJSON)
+	require.NoError(t, err)
+	require.NoError(t, req.Validate())
+	return req
+}
 
+func mutateRequest(t *testing.T, mutate func(root map[string]any, fields map[string]any)) string {
+	t.Helper()
+	var root map[string]any
+	require.NoError(t, json.Unmarshal([]byte(samplePismoJSON), &root))
+	fields, ok := root["fields"].(map[string]any)
+	require.True(t, ok)
+	mutate(root, fields)
+	raw, err := json.Marshal(root)
+	require.NoError(t, err)
+	return string(raw)
+}
+
+func TestSampleRequestValidate(t *testing.T) {
+	req := validRequest(t)
+
+	assert.Equal(t, "1111", req.ID)
+	assert.Equal(t, EntityTransaction, req.Entity)
+	assert.Equal(t, "0100", req.Fields.MTI)
+	assert.Equal(t, int64(1234), *req.Fields.CardID)
+	assert.Equal(t, int64(1234), *req.Fields.AccountID)
+	assert.Equal(t, "1234", req.Fields.AccountIDString())
+	assert.Equal(t, "10.00", req.Fields.AmountSettlementFixed())
+	assert.Equal(t, "0", req.Fields.NetworkScore.Decimal.String())
+	assert.Equal(t, "12345", req.Fields.CardholderPostalCode.String())
+	assert.Equal(t, "999", req.Fields.CardholderStreetNumber.String())
+
+	blocks := req.CardMetadataBlocks()
+	assert.NotEmpty(t, blocks.AccountOwnerData)
+	assert.NotEmpty(t, blocks.AdditionalServiceRequestData)
+}
+
+func TestKnownSampleVariationsAccepted(t *testing.T) {
 	tests := []struct {
 		name   string
-		mutate func(*AuthorizationInput)
-		field  string
+		mutate func(root map[string]any, fields map[string]any)
 	}{
-		{"mti empty", func(in *AuthorizationInput) { in.MTI = "" }, "mti"},
-		{"mti short", func(in *AuthorizationInput) { in.MTI = "010" }, "mti"},
-		{"mti long", func(in *AuthorizationInput) { in.MTI = "01000" }, "mti"},
-		{"mti non digit", func(in *AuthorizationInput) { in.MTI = "01A0" }, "mti"},
-		{"mti must start with zero", func(in *AuthorizationInput) { in.MTI = "1100" }, "mti"},
-		{"pan empty", func(in *AuthorizationInput) { in.PAN = "" }, "pan"},
-		{"pan too long", func(in *AuthorizationInput) { in.PAN = strings.Repeat("1", 256) }, "pan"},
-		{"processing_code short", func(in *AuthorizationInput) { in.ProcessingCode = "00300" }, "processing_code"},
-		{"processing_code non digit", func(in *AuthorizationInput) { in.ProcessingCode = "00300A" }, "processing_code"},
-		{"amount zero", func(in *AuthorizationInput) { in.TransactionAmount = 0 }, "transaction_amount"},
-		{"amount negative", func(in *AuthorizationInput) { in.TransactionAmount = -1 }, "transaction_amount"},
-		{"transmission month", func(in *AuthorizationInput) { in.TransmissionDateTime = "1327120000" }, "transmission_date_time"},
-		{"transmission day", func(in *AuthorizationInput) { in.TransmissionDateTime = "1232120000" }, "transmission_date_time"},
-		{"transmission hour", func(in *AuthorizationInput) { in.TransmissionDateTime = "1227240000" }, "transmission_date_time"},
-		{"transmission minute", func(in *AuthorizationInput) { in.TransmissionDateTime = "1227126000" }, "transmission_date_time"},
-		{"transmission second", func(in *AuthorizationInput) { in.TransmissionDateTime = "1227120060" }, "transmission_date_time"},
-		{"transmission length", func(in *AuthorizationInput) { in.TransmissionDateTime = "122712000" }, "transmission_date_time"},
-		{"transmission non digit", func(in *AuthorizationInput) { in.TransmissionDateTime = "122712000A" }, "transmission_date_time"},
-		{"stan letters", func(in *AuthorizationInput) { in.STAN = "00012A" }, "stan"},
-		{"local time hour", func(in *AuthorizationInput) { in.LocalTimeDate = "2400001227" }, "local_time_date"},
-		{"local time minute", func(in *AuthorizationInput) { in.LocalTimeDate = "1260001227" }, "local_time_date"},
-		{"local time second", func(in *AuthorizationInput) { in.LocalTimeDate = "1200601227" }, "local_time_date"},
-		{"local date month", func(in *AuthorizationInput) { in.LocalTimeDate = "1200001327" }, "local_time_date"},
-		{"local date day", func(in *AuthorizationInput) { in.LocalTimeDate = "1200001232" }, "local_time_date"},
-		{"local date length", func(in *AuthorizationInput) { in.LocalTimeDate = "120000122" }, "local_time_date"},
-		{"expiration month zero", func(in *AuthorizationInput) { in.ExpirationDate = "3000" }, "expiration_date"},
-		{"expiration month invalid", func(in *AuthorizationInput) { in.ExpirationDate = "3013" }, "expiration_date"},
-		{"expiration length", func(in *AuthorizationInput) { in.ExpirationDate = "301" }, "expiration_date"},
-		{"expiration non digit", func(in *AuthorizationInput) { in.ExpirationDate = "30A0" }, "expiration_date"},
-		{"mcc length", func(in *AuthorizationInput) { in.MCC = "541" }, "mcc"},
-		{"mcc non digit", func(in *AuthorizationInput) { in.MCC = "54A1" }, "mcc"},
-		{"pos entry mode length", func(in *AuthorizationInput) { in.POSEntryMode = "05" }, "pos_entry_mode"},
-		{"pos entry mode non digit", func(in *AuthorizationInput) { in.POSEntryMode = "05A" }, "pos_entry_mode"},
-		{"card sequence number length", func(in *AuthorizationInput) { in.CardSequenceNumber = "01" }, "card_sequence_number"},
-		{"card sequence number non digit", func(in *AuthorizationInput) { in.CardSequenceNumber = "00A" }, "card_sequence_number"},
-		{"pos condition code length", func(in *AuthorizationInput) { in.POSConditionCode = "0" }, "pos_condition_code"},
-		{"pos condition code non digit", func(in *AuthorizationInput) { in.POSConditionCode = "0A" }, "pos_condition_code"},
-		{"track2 empty", func(in *AuthorizationInput) { in.Track2Data = "" }, "track_2_data"},
-		{"track2 too long", func(in *AuthorizationInput) { in.Track2Data = strings.Repeat("1", 256) }, "track_2_data"},
-		{"rrn short", func(in *AuthorizationInput) { in.RRN = "12345678901" }, "rrn"},
-		{"rrn too long", func(in *AuthorizationInput) { in.RRN = "1234567890123" }, "rrn"},
-		{"rrn non alnum", func(in *AuthorizationInput) { in.RRN = "12345678901-" }, "rrn"},
-		{"terminal id short", func(in *AuthorizationInput) { in.TerminalID = "TERM001" }, "terminal_id"},
-		{"terminal id long", func(in *AuthorizationInput) { in.TerminalID = "TERM00012" }, "terminal_id"},
-		{"merchant id short", func(in *AuthorizationInput) { in.MerchantID = "MERCHANT000000" }, "merchant_id"},
-		{"merchant id long", func(in *AuthorizationInput) { in.MerchantID = "MERCHANT00000012" }, "merchant_id"},
-		{"card acceptor empty", func(in *AuthorizationInput) { in.CardAcceptorNameLocation = "" }, "card_acceptor_name_location"},
-		{"card acceptor too long", func(in *AuthorizationInput) { in.CardAcceptorNameLocation = strings.Repeat("A", 41) }, "card_acceptor_name_location"},
-		{"currency short", func(in *AuthorizationInput) { in.CurrencyCode = "98" }, "currency_code"},
-		{"currency non digit", func(in *AuthorizationInput) { in.CurrencyCode = "98A" }, "currency_code"},
-		{"pin empty", func(in *AuthorizationInput) { in.PinData = "" }, "pin_data"},
-		{"pin too long", func(in *AuthorizationInput) { in.PinData = strings.Repeat("1", 256) }, "pin_data"},
-		{"icc empty", func(in *AuthorizationInput) { in.ICCEMVSystemRelatedData = "" }, "icc_emv_system_related_data"},
-		{"icc too long", func(in *AuthorizationInput) { in.ICCEMVSystemRelatedData = strings.Repeat("1", 4097) }, "icc_emv_system_related_data"},
+		{
+			name: "processing code 6 digits",
+			mutate: func(_ map[string]any, fields map[string]any) {
+				fields["processing_code"] = "003000"
+			},
+		},
+		{
+			name: "processing code 00",
+			mutate: func(_ map[string]any, fields map[string]any) {
+				fields["processing_code"] = "00"
+			},
+		},
+		{
+			name: "entry mode omitted",
+			mutate: func(_ map[string]any, fields map[string]any) {
+				delete(fields, "entry_mode")
+			},
+		},
+		{
+			name: "cardholder postal code string",
+			mutate: func(_ map[string]any, fields map[string]any) {
+				fields["cardholder_postal_code"] = "12345"
+			},
+		},
+		{
+			name: "cardholder postal code number",
+			mutate: func(_ map[string]any, fields map[string]any) {
+				fields["cardholder_postal_code"] = 12345
+			},
+		},
+		{
+			name: "street number string",
+			mutate: func(_ map[string]any, fields map[string]any) {
+				fields["cardholder_street_number"] = "999"
+			},
+		},
+		{
+			name: "network score number",
+			mutate: func(_ map[string]any, fields map[string]any) {
+				fields["network_score"] = 0
+			},
+		},
+		{
+			name: "network score string",
+			mutate: func(_ map[string]any, fields map[string]any) {
+				fields["network_score"] = "0"
+			},
+		},
+		{
+			name: "transaction timestamp with T",
+			mutate: func(_ map[string]any, fields map[string]any) {
+				fields["transaction_timestamp"] = "2019-05-09T15:52:00"
+			},
+		},
+		{
+			name: "transaction timestamp with space",
+			mutate: func(_ map[string]any, fields map[string]any) {
+				fields["transaction_timestamp"] = "2019-05-09 15:52:00"
+			},
+		},
+		{
+			name: "card metadata arbitrary keys",
+			mutate: func(root map[string]any, _ map[string]any) {
+				root["card_metadata"].(map[string]any)["arbitrary"] = map[string]any{"nested": true}
+			},
+		},
+		{
+			name: "optional fields omitted",
+			mutate: func(_ map[string]any, fields map[string]any) {
+				delete(fields, "amount_transaction")
+				delete(fields, "cvv_data")
+				delete(fields, "validation_results")
+				delete(fields, "network_score")
+				delete(fields, "incoming_authorization_code")
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			in := validInput()
-			tt.mutate(&in)
+			raw := mutateRequest(t, tt.mutate)
+			req, err := decodeRequest(t, raw)
+			require.NoError(t, err)
+			assert.NoError(t, req.Validate())
+		})
+	}
+}
 
-			err := in.Validate()
-
+func TestRequiredFieldValidation(t *testing.T) {
+	required := []string{
+		"mti", "card_id", "account_id", "amount_local", "amount_settlement",
+		"transaction_timestamp", "processing_code", "currency", "authorization_code",
+		"response_code", "original_network_data", "cardholder_postal_code",
+		"cardholder_street_number", "cardholder_street_address",
+	}
+	for _, field := range required {
+		t.Run("missing "+field, func(t *testing.T) {
+			raw := mutateRequest(t, func(_ map[string]any, fields map[string]any) {
+				delete(fields, field)
+			})
+			req, err := decodeRequest(t, raw)
+			require.NoError(t, err)
+			err = req.Validate()
 			require.Error(t, err)
 			assert.ErrorIs(t, err, ErrValidation)
-			var verr *ValidationError
-			require.True(t, errors.As(err, &verr))
-			assert.Equal(t, tt.field, verr.Field)
-			assert.Equal(t, "validation failed: "+tt.field, err.Error())
+			var validationErr *ValidationError
+			require.ErrorAs(t, err, &validationErr)
+			assert.Equal(t, field, validationErr.Field)
 		})
 	}
 }
 
-func TestAuthorizationInputValidateMTIAccepted(t *testing.T) {
-	for _, mti := range []string{"0100", "0200", "0400"} {
-		in := validInput()
-		in.MTI = mti
-		require.NoError(t, in.Validate(), "mti %s should be accepted", mti)
-	}
-}
-
-func TestComputeAuthorizationID(t *testing.T) {
-	auth := validInput().ToAuthorization()
-
-	assert.Equal(t, "7f3583d1-5f41-513b-83f6-6d5a2922162c", auth.ComputeAuthorizationID())
-
-	again := validInput().ToAuthorization()
-	assert.Equal(t, auth.ComputeAuthorizationID(), again.ComputeAuthorizationID())
-
-	outsideCanonical := validInput().ToAuthorization()
-	outsideCanonical.PAN = "5555555555554444"
-	outsideCanonical.PinData = "OTHERPIN"
-	outsideCanonical.ICCEMVSystemRelatedData = "OTHEREMV"
-	assert.Equal(t, auth.ComputeAuthorizationID(), outsideCanonical.ComputeAuthorizationID())
-
-	changes := []struct {
-		name   string
-		mutate func(*Authorization)
-	}{
-		{"mti", func(a *Authorization) { a.MTI = "0200" }},
-		{"processing_code", func(a *Authorization) { a.ProcessingCode = "003001" }},
-		{"transaction_amount", func(a *Authorization) { a.TransactionAmount = 1235 }},
-		{"transmission_date_time", func(a *Authorization) { a.TransmissionDateTime = "1227120001" }},
-		{"stan", func(a *Authorization) { a.STAN = "000124" }},
-		{"card_sequence_number", func(a *Authorization) { a.CardSequenceNumber = "002" }},
-		{"terminal_id", func(a *Authorization) { a.TerminalID = "TERM0002" }},
-		{"merchant_id", func(a *Authorization) { a.MerchantID = "MERCHANT0000002" }},
-		{"rrn", func(a *Authorization) { a.RRN = "123456789013" }},
-	}
-	for _, tt := range changes {
-		t.Run(tt.name, func(t *testing.T) {
-			changed := auth
-			tt.mutate(&changed)
-			assert.NotEqual(t, auth.ComputeAuthorizationID(), changed.ComputeAuthorizationID())
+func TestEnvelopeValidation(t *testing.T) {
+	t.Run("empty id", func(t *testing.T) {
+		raw := mutateRequest(t, func(root map[string]any, _ map[string]any) {
+			root["id"] = "  "
 		})
-	}
-}
-
-func TestResponseMTI(t *testing.T) {
-	assert.Equal(t, "0110", ResponseMTI("0100"))
-	assert.Equal(t, "0210", ResponseMTI("0200"))
-	assert.Equal(t, "0410", ResponseMTI("0400"))
-	assert.Equal(t, "", ResponseMTI("1100"))
-	assert.Equal(t, "", ResponseMTI(""))
-}
-
-func TestGenerateAuthorizationIDResponse(t *testing.T) {
-	pattern := regexp.MustCompile(`^[A-Z0-9]{6}$`)
-	for i := 0; i < 100; i++ {
-		id, err := GenerateAuthorizationIDResponse()
-
+		req, err := decodeRequest(t, raw)
 		require.NoError(t, err)
-		assert.True(t, pattern.MatchString(id), "unexpected id %q", id)
-	}
+		err = req.Validate()
+		require.Error(t, err)
+		assert.Equal(t, "id", err.(*ValidationError).Field)
+	})
+
+	t.Run("invalid entity", func(t *testing.T) {
+		raw := mutateRequest(t, func(root map[string]any, _ map[string]any) {
+			root["entity"] = "card"
+		})
+		req, err := decodeRequest(t, raw)
+		require.NoError(t, err)
+		err = req.Validate()
+		require.Error(t, err)
+		assert.Equal(t, "entity", err.(*ValidationError).Field)
+	})
+
+	t.Run("unknown envelope field", func(t *testing.T) {
+		raw := mutateRequest(t, func(root map[string]any, _ map[string]any) {
+			root["unexpected"] = true
+		})
+		_, err := decodeRequest(t, raw)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unknown field")
+	})
+
+	t.Run("unknown fields field", func(t *testing.T) {
+		raw := mutateRequest(t, func(_ map[string]any, fields map[string]any) {
+			fields["unexpected"] = true
+		})
+		_, err := decodeRequest(t, raw)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unknown field")
+	})
+
+	t.Run("legacy payload rejected", func(t *testing.T) {
+		legacy := `{"mti":"0100","pan":"4111111111111111","processing_code":"003000","transaction_amount":1234}`
+		_, err := decodeRequest(t, legacy)
+		require.Error(t, err)
+	})
 }
 
-func TestAuthorizationAmountBRL(t *testing.T) {
+func TestInvalidFieldValues(t *testing.T) {
 	tests := []struct {
-		cents int64
-		want  string
+		name   string
+		mutate func(root map[string]any, fields map[string]any)
+		field  string
 	}{
-		{1234, "12.34"},
-		{5, "0.05"},
-		{100, "1.00"},
+		{"mti format", func(_ map[string]any, f map[string]any) { f["mti"] = "100" }, "mti"},
+		{"processing code format", func(_ map[string]any, f map[string]any) { f["processing_code"] = "0030" }, "processing_code"},
+		{"currency format", func(_ map[string]any, f map[string]any) { f["currency"] = "98" }, "currency"},
+		{"timestamp with timezone", func(_ map[string]any, f map[string]any) { f["transaction_timestamp"] = "2019-05-09T15:52:00Z" }, "transaction_timestamp"},
+		{"timestamp invalid", func(_ map[string]any, f map[string]any) { f["transaction_timestamp"] = "09/05/2019" }, "transaction_timestamp"},
+		{"card type enum", func(_ map[string]any, f map[string]any) { f["card_type"] = "OTHER" }, "card_type"},
+		{"account type enum", func(_ map[string]any, f map[string]any) { f["account_type"] = "99" }, "account_type"},
+		{"authorization code format", func(_ map[string]any, f map[string]any) { f["authorization_code"] = "ABC12" }, "authorization_code"},
+		{"response code format", func(_ map[string]any, f map[string]any) { f["response_code"] = "0" }, "response_code"},
+		{"original network data not object", func(_ map[string]any, f map[string]any) { f["original_network_data"] = "..." }, "original_network_data"},
+		{"validation results not array", func(_ map[string]any, f map[string]any) { f["validation_results"] = map[string]any{} }, "validation_results"},
+		{"validation results item not object", func(_ map[string]any, f map[string]any) { f["validation_results"] = []any{"x"} }, "validation_results"},
+		{"empty street address", func(_ map[string]any, f map[string]any) { f["cardholder_street_address"] = " " }, "cardholder_street_address"},
+		{"empty postal code", func(_ map[string]any, f map[string]any) { f["cardholder_postal_code"] = "" }, "cardholder_postal_code"},
 	}
-	for _, tt := range tests {
-		auth := Authorization{TransactionAmount: tt.cents}
 
-		assert.Equal(t, decimal.RequireFromString(tt.want), auth.AmountBRL())
-		assert.Equal(t, tt.want, auth.AmountBRLString())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := mutateRequest(t, tt.mutate)
+			req, err := decodeRequest(t, raw)
+			require.NoError(t, err)
+			err = req.Validate()
+			require.Error(t, err)
+			var validationErr *ValidationError
+			require.ErrorAs(t, err, &validationErr)
+			assert.Equal(t, tt.field, validationErr.Field)
+		})
 	}
 }
 
-func TestMaskPAN(t *testing.T) {
-	assert.Equal(t, "411111******1111", MaskPAN("4111111111111111"))
-	assert.Equal(t, "**********", MaskPAN("1234567890"))
-	assert.Equal(t, "", MaskPAN(""))
+func TestAmountMustBeJSONNumber(t *testing.T) {
+	raw := mutateRequest(t, func(_ map[string]any, fields map[string]any) {
+		fields["amount_settlement"] = "10.00"
+	})
+	_, err := decodeRequest(t, raw)
+	require.Error(t, err)
+}
+
+func TestCardMetadataConditionalRules(t *testing.T) {
+	t.Run("account_name_request Y valid", func(t *testing.T) {
+		raw := mutateRequest(t, func(root map[string]any, _ map[string]any) {
+			meta := root["card_metadata"].(map[string]any)
+			meta["additional_service_request_data"] = map[string]any{"account_name_request": "Y"}
+		})
+		req, err := decodeRequest(t, raw)
+		require.NoError(t, err)
+		assert.NoError(t, req.Validate())
+	})
+
+	t.Run("account_name_request Y requires owner data", func(t *testing.T) {
+		raw := mutateRequest(t, func(root map[string]any, _ map[string]any) {
+			meta := root["card_metadata"].(map[string]any)
+			meta["additional_service_request_data"] = map[string]any{"account_name_request": "Y"}
+			delete(meta, "account_owner_data")
+		})
+		req, err := decodeRequest(t, raw)
+		require.NoError(t, err)
+		err = req.Validate()
+		require.Error(t, err)
+		assert.Equal(t, "account_owner_data", err.(*ValidationError).Field)
+	})
+
+	t.Run("account_name_request Y requires result decisions", func(t *testing.T) {
+		raw := mutateRequest(t, func(root map[string]any, _ map[string]any) {
+			meta := root["card_metadata"].(map[string]any)
+			meta["additional_service_request_data"] = map[string]any{"account_name_request": "Y"}
+			meta["account_owner_data"] = []any{map[string]any{"account_owner_type": "PRIMARY_OWNER"}}
+		})
+		req, err := decodeRequest(t, raw)
+		require.NoError(t, err)
+		err = req.Validate()
+		require.Error(t, err)
+		assert.Equal(t, "additional_service_result_data", err.(*ValidationError).Field)
+	})
+
+	t.Run("account_name_request Y missing match decision", func(t *testing.T) {
+		raw := mutateRequest(t, func(root map[string]any, _ map[string]any) {
+			meta := root["card_metadata"].(map[string]any)
+			meta["additional_service_request_data"] = map[string]any{"account_name_request": "Y"}
+			meta["account_owner_data"] = []any{map[string]any{"account_owner_type": "PRIMARY_OWNER"}}
+			meta["additional_service_result_data"] = map[string]any{
+				"full_name_account_match_decision":   "MATCH",
+				"last_name_account_match_decision":   "MATCH",
+				"middle_name_account_match_decision": "MATCH",
+			}
+		})
+		req, err := decodeRequest(t, raw)
+		require.NoError(t, err)
+		err = req.Validate()
+		require.Error(t, err)
+		assert.Equal(t, "first_name_account_match_decision", err.(*ValidationError).Field)
+	})
+
+	t.Run("account_name_request Y invalid decision enum", func(t *testing.T) {
+		raw := mutateRequest(t, func(root map[string]any, _ map[string]any) {
+			meta := root["card_metadata"].(map[string]any)
+			meta["additional_service_request_data"] = map[string]any{"account_name_request": "Y"}
+			meta["account_owner_data"] = []any{map[string]any{"account_owner_type": "PRIMARY_OWNER"}}
+			meta["additional_service_result_data"] = map[string]any{
+				"full_name_account_match_decision":   "MAYBE",
+				"last_name_account_match_decision":   "MATCH",
+				"middle_name_account_match_decision": "MATCH",
+				"first_name_account_match_decision":  "MATCH",
+			}
+		})
+		req, err := decodeRequest(t, raw)
+		require.NoError(t, err)
+		err = req.Validate()
+		require.Error(t, err)
+		assert.Equal(t, "full_name_account_match_decision", err.(*ValidationError).Field)
+	})
+
+	t.Run("account_name_request I requires result", func(t *testing.T) {
+		raw := mutateRequest(t, func(root map[string]any, _ map[string]any) {
+			meta := root["card_metadata"].(map[string]any)
+			meta["account_owner_data"] = []any{map[string]any{"account_owner_type": "PRIMARY_OWNER"}}
+		})
+		req, err := decodeRequest(t, raw)
+		require.NoError(t, err)
+		err = req.Validate()
+		require.Error(t, err)
+		assert.Equal(t, "account_name_request_result", err.(*ValidationError).Field)
+	})
+
+	t.Run("account_name_request invalid value", func(t *testing.T) {
+		raw := mutateRequest(t, func(root map[string]any, _ map[string]any) {
+			meta := root["card_metadata"].(map[string]any)
+			meta["additional_service_request_data"] = map[string]any{"account_name_request": "X"}
+		})
+		req, err := decodeRequest(t, raw)
+		require.NoError(t, err)
+		err = req.Validate()
+		require.Error(t, err)
+		assert.Equal(t, "account_name_request", err.(*ValidationError).Field)
+	})
+
+	t.Run("card_metadata must be object", func(t *testing.T) {
+		raw := mutateRequest(t, func(root map[string]any, _ map[string]any) {
+			root["card_metadata"] = []any{"invalid"}
+		})
+		req, err := decodeRequest(t, raw)
+		require.NoError(t, err)
+		err = req.Validate()
+		require.Error(t, err)
+		assert.Equal(t, "card_metadata", err.(*ValidationError).Field)
+	})
+}
+
+func TestDecisions(t *testing.T) {
+	assert.Equal(t, Decision{IsApproved: true, ResponseCode: "00"}, ApprovedDecision())
+	assert.Equal(t, Decision{IsApproved: false, ResponseCode: "05", MerchantDenialCode: "03"}, FraudDeniedDecision())
+	assert.Equal(t, Decision{IsApproved: false, ResponseCode: "51", MerchantDenialCode: "02"}, InsufficientBalanceDecision())
+	assert.Equal(t, Decision{IsApproved: false, ResponseCode: "94", MerchantDenialCode: "03"}, DuplicateDecision())
+}
+
+func TestRequestMarshalsEnvelope(t *testing.T) {
+	req := validRequest(t)
+	raw, err := json.Marshal(req)
+	require.NoError(t, err)
+
+	var decoded map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	assert.Contains(t, decoded, "id")
+	assert.Contains(t, decoded, "entity")
+	assert.Contains(t, decoded, "fields")
+	assert.Contains(t, decoded, "card_metadata")
+
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(decoded["fields"], &fields))
+	assert.Equal(t, "00", fields["response_code"])
+	assert.Equal(t, float64(12345), fields["cardholder_postal_code"])
+	assert.Equal(t, "0", fields["network_score"])
+	assert.False(t, strings.Contains(string(raw), "authorization_id"))
 }

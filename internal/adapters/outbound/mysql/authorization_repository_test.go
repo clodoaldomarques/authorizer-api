@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -173,32 +174,93 @@ func openFakeDB(t *testing.T, state *fakeState) *sql.DB {
 	return db
 }
 
-func sampleAuthorization() domain.Authorization {
+const fullAuthorizationJSON = `{
+  "id": "1111",
+  "entity": "transaction",
+  "fields": {
+    "mti": "0100",
+    "card_id": 1234,
+    "account_id": 5678,
+    "amount_transaction": 10,
+    "amount_local": 20.5,
+    "amount_settlement": 30.25,
+    "transaction_timestamp": "2026-12-27T12:00:00",
+    "processing_code": "003000",
+    "payment_card_brand": "Mastercard",
+    "currency": "986",
+    "merchant_id_code": "687555537877464",
+    "merchant_name": "PISMO",
+    "merchant_city": "SAO PAULO",
+    "merchant_state_or_country_code": "BRA",
+    "merchant_terminal_id": "12300004",
+    "atc_chip": "43",
+    "atc_database": "[748,652,998]",
+    "cvv_data": "CVV_PRESENT",
+    "entry_mode": "051",
+    "mcc": "5411",
+    "card_type": "PLASTIC",
+    "country_code": "076",
+    "chip_validation": true,
+    "postal_code": "31404",
+    "chip_cryptogram_information_data": "80",
+    "chip_transaction_date": "190425",
+    "chip_transaction_type": "chip",
+    "chip_amount_authorized": "000000000010",
+    "chip_transaction_currency_code": "0076",
+    "chip_application_interchange_profile": "0076",
+    "chip_terminal_country_code": "076",
+    "chip_cardholder_verification_method": "420300",
+    "chip_terminal_capabilities": "E0F0C8",
+    "chip_amount_other": "string",
+    "chip_application_transaction_counter": "3900",
+    "cardholder_postal_code": 12345,
+    "transaction_type": "00",
+    "nsu": "15469",
+    "retrieval_reference_number": "5600001085571",
+    "authorization_code": "ABCD12",
+    "incoming_authorization_code": "ABCD12",
+    "response_code": "00",
+    "terminal_capability": "cap",
+    "tvr": "0000248000",
+    "cvr": "0110A040002A00000000000000000000FF",
+    "number_of_installments": 3,
+    "network_score": "42.5",
+    "pos_postal_code": "22222222",
+    "acquirer_code": "acq",
+    "denial_code": "CED",
+    "financial_network_code": "ABC",
+    "banknet_reference_number": "123456",
+    "original_network_data": {"iso": "raw"},
+    "cvv_presence": true,
+    "password_present": true,
+    "account_type": "30",
+    "validation_results": [{"name": "ARQC", "status": "APPROVED"}],
+    "program_id": 0,
+    "token_id": 1234,
+    "wallet_id": "1234",
+    "cardholder_street_number": 999,
+    "cardholder_street_address": "Production St.",
+    "match_address": true,
+    "match_postal_code": true,
+    "no_address_data": false
+  },
+  "card_metadata": {
+    "arbitrary": {"nested": true},
+    "account_owner_data": [{"account_owner_type": "PRIMARY_OWNER"}],
+    "additional_service_result_data": {"account_name_request_result": "NAME_MATCH_PERFORMED"},
+    "additional_service_request_data": {"account_name_request": "I"}
+  }
+}`
+
+func sampleAuthorization(t *testing.T) domain.Authorization {
+	t.Helper()
+	var req domain.PismoRequest
+	require.NoError(t, json.Unmarshal([]byte(fullAuthorizationJSON), &req))
+	require.NoError(t, req.Validate())
 	return domain.Authorization{
-		MTI:                      "0100",
-		PAN:                      "4111111111111111",
-		ProcessingCode:           "003000",
-		TransactionAmount:        1234,
-		TransmissionDateTime:     "1227120000",
-		STAN:                     "000123",
-		LocalTimeDate:            "1200001227",
-		ExpirationDate:           "1230",
-		MCC:                      "5411",
-		POSEntryMode:             "051",
-		CardSequenceNumber:       "001",
-		POSConditionCode:         "00",
-		Track2Data:               "4111111111111111=30121010000000000000",
-		RRN:                      "123456789012",
-		TerminalID:               "TERM0001",
-		MerchantID:               "MERCHANT0000001",
-		CardAcceptorNameLocation: "LOJA EXEMPLO SAO PAULO BR",
-		CurrencyCode:             "986",
-		PinData:                  "ABCDEF0123456789",
-		ICCEMVSystemRelatedData:  "9F2608A1B2C3D4E5F607",
-		AuthorizationID:          "7f3583d1-5f41-513b-83f6-6d5a2922162c",
-		AuthorizationIDResponse:  "ABC123",
-		ResponseCode:             "00",
-		CreatedAt:                time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC),
+		Request:   req,
+		Decision:  domain.ApprovedDecision(),
+		CreatedAt: time.Date(2026, 12, 27, 12, 0, 0, 123000000, time.UTC),
 	}
 }
 
@@ -206,22 +268,21 @@ func TestExistsByAuthorizationID(t *testing.T) {
 	t.Run("not found", func(t *testing.T) {
 		state := &fakeState{exists: false}
 		repo := NewAuthorizationRepository(openFakeDB(t, state))
-		authorizationID := "7f3583d1-5f41-513b-83f6-6d5a2922162c"
 
-		exists, err := repo.ExistsByAuthorizationID(context.Background(), authorizationID)
+		exists, err := repo.ExistsByAuthorizationID(context.Background(), "1111")
 
 		require.NoError(t, err)
 		assert.False(t, exists)
 		assert.Equal(t, 1, state.queryCalls)
 		require.Len(t, state.lastQueryArgs, 1)
-		assert.Equal(t, authorizationID, state.lastQueryArgs[0].Value)
+		assert.Equal(t, "1111", state.lastQueryArgs[0].Value)
 	})
 
 	t.Run("found", func(t *testing.T) {
 		state := &fakeState{exists: true}
 		repo := NewAuthorizationRepository(openFakeDB(t, state))
 
-		exists, err := repo.ExistsByAuthorizationID(context.Background(), "7f3583d1-5f41-513b-83f6-6d5a2922162c")
+		exists, err := repo.ExistsByAuthorizationID(context.Background(), "1111")
 
 		require.NoError(t, err)
 		assert.True(t, exists)
@@ -231,7 +292,7 @@ func TestExistsByAuthorizationID(t *testing.T) {
 		state := &fakeState{existsErr: errors.New("db down")}
 		repo := NewAuthorizationRepository(openFakeDB(t, state))
 
-		exists, err := repo.ExistsByAuthorizationID(context.Background(), "7f3583d1-5f41-513b-83f6-6d5a2922162c")
+		exists, err := repo.ExistsByAuthorizationID(context.Background(), "1111")
 
 		require.Error(t, err)
 		assert.False(t, exists)
@@ -242,7 +303,7 @@ func TestExistsByAuthorizationID(t *testing.T) {
 func TestRunInTransactionInsertAndCommit(t *testing.T) {
 	state := &fakeState{}
 	repo := NewAuthorizationRepository(openFakeDB(t, state))
-	auth := sampleAuthorization()
+	auth := sampleAuthorization(t)
 
 	err := repo.RunInTransaction(context.Background(), func(tx ports.Transaction) error {
 		return tx.Insert(context.Background(), auth)
@@ -255,34 +316,147 @@ func TestRunInTransactionInsertAndCommit(t *testing.T) {
 	assert.Equal(t, 0, state.rollbackCalls)
 	require.Len(t, state.committed, 1)
 	args := state.committed[0]
-	require.Len(t, args, 24)
-	assert.Equal(t, auth.MTI, args[0])
-	assert.Equal(t, auth.PAN, args[1])
-	assert.Equal(t, auth.ProcessingCode, args[2])
-	assert.Equal(t, auth.TransactionAmount, args[3])
-	assert.Equal(t, auth.TransmissionDateTime, args[4])
-	assert.Equal(t, auth.STAN, args[5])
-	assert.Equal(t, auth.LocalTimeDate, args[6])
-	assert.Equal(t, auth.ExpirationDate, args[7])
-	assert.Equal(t, auth.MCC, args[8])
-	assert.Equal(t, auth.POSEntryMode, args[9])
-	assert.Equal(t, auth.CardSequenceNumber, args[10])
-	assert.Equal(t, auth.POSConditionCode, args[11])
-	assert.Equal(t, auth.Track2Data, args[12])
-	assert.Equal(t, auth.RRN, args[13])
-	assert.Equal(t, auth.TerminalID, args[14])
-	assert.Equal(t, auth.MerchantID, args[15])
-	assert.Equal(t, auth.CardAcceptorNameLocation, args[16])
-	assert.Equal(t, auth.CurrencyCode, args[17])
-	assert.Equal(t, auth.PinData, args[18])
-	assert.Equal(t, auth.ICCEMVSystemRelatedData, args[19])
-	assert.Equal(t, auth.AuthorizationID, args[20])
-	assert.Equal(t, auth.AuthorizationIDResponse, args[21])
-	assert.Equal(t, auth.ResponseCode, args[22])
-	createdAt, ok := args[23].(time.Time)
+	require.Len(t, args, 75)
+
+	f := auth.Request.Fields
+	assert.Equal(t, "1111", args[0])
+	assert.Equal(t, "transaction", args[1])
+	assert.Equal(t, f.MTI, args[2])
+	assert.Equal(t, int64(1234), args[3])
+	assert.Equal(t, int64(5678), args[4])
+	assert.Equal(t, "10.00", args[5])
+	assert.Equal(t, "20.50", args[6])
+	assert.Equal(t, "30.25", args[7])
+	timestamp, ok := args[8].(time.Time)
+	require.True(t, ok)
+	assert.Equal(t, time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC), timestamp.UTC())
+	assert.Equal(t, "003000", args[9])
+	assert.Equal(t, "986", args[10])
+	assert.Equal(t, "Mastercard", args[11])
+	assert.Equal(t, "687555537877464", args[12])
+	assert.Equal(t, "PISMO", args[13])
+	assert.Equal(t, "SAO PAULO", args[14])
+	assert.Equal(t, "BRA", args[15])
+	assert.Equal(t, "12300004", args[16])
+	assert.Equal(t, "43", args[17])
+	assert.Equal(t, "[748,652,998]", args[18])
+	assert.Equal(t, "CVV_PRESENT", args[19])
+	assert.Equal(t, "051", args[20])
+	assert.Equal(t, "5411", args[21])
+	assert.Equal(t, "PLASTIC", args[22])
+	assert.Equal(t, "076", args[23])
+	assert.Equal(t, true, args[24])
+	assert.Equal(t, "31404", args[25])
+	assert.Equal(t, "80", args[26])
+	assert.Equal(t, "190425", args[27])
+	assert.Equal(t, "chip", args[28])
+	assert.Equal(t, "000000000010", args[29])
+	assert.Equal(t, "0076", args[30])
+	assert.Equal(t, "0076", args[31])
+	assert.Equal(t, "076", args[32])
+	assert.Equal(t, "420300", args[33])
+	assert.Equal(t, "E0F0C8", args[34])
+	assert.Equal(t, "string", args[35])
+	assert.Equal(t, "3900", args[36])
+	assert.Equal(t, "12345", args[37])
+	assert.Equal(t, "00", args[38])
+	assert.Equal(t, "15469", args[39])
+	assert.Equal(t, "5600001085571", args[40])
+	assert.Equal(t, "ABCD12", args[41])
+	assert.Equal(t, "ABCD12", args[42])
+	assert.Equal(t, "00", args[43])
+	assert.Equal(t, "cap", args[44])
+	assert.Equal(t, "0000248000", args[45])
+	assert.Equal(t, "0110A040002A00000000000000000000FF", args[46])
+	assert.Equal(t, int64(3), args[47])
+	assert.Equal(t, "42.5", args[48])
+	assert.Equal(t, "22222222", args[49])
+	assert.Equal(t, "acq", args[50])
+	assert.Equal(t, "CED", args[51])
+	assert.Equal(t, "ABC", args[52])
+	assert.Equal(t, "123456", args[53])
+	assert.JSONEq(t, `{"iso":"raw"}`, args[54].(string))
+	assert.Equal(t, true, args[55])
+	assert.Equal(t, true, args[56])
+	assert.Equal(t, "30", args[57])
+	assert.JSONEq(t, `[{"name":"ARQC","status":"APPROVED"}]`, args[58].(string))
+	assert.Equal(t, int64(0), args[59])
+	assert.Equal(t, int64(1234), args[60])
+	assert.Equal(t, "1234", args[61])
+	assert.Equal(t, "999", args[62])
+	assert.Equal(t, "Production St.", args[63])
+	assert.Equal(t, true, args[64])
+	assert.Equal(t, true, args[65])
+	assert.Equal(t, false, args[66])
+	assert.JSONEq(t, `{"arbitrary":{"nested":true},"account_owner_data":[{"account_owner_type":"PRIMARY_OWNER"}],"additional_service_result_data":{"account_name_request_result":"NAME_MATCH_PERFORMED"},"additional_service_request_data":{"account_name_request":"I"}}`, args[67].(string))
+	assert.JSONEq(t, `[{"account_owner_type":"PRIMARY_OWNER"}]`, args[68].(string))
+	assert.JSONEq(t, `{"account_name_request_result":"NAME_MATCH_PERFORMED"}`, args[69].(string))
+	assert.JSONEq(t, `{"account_name_request":"I"}`, args[70].(string))
+	assert.Equal(t, true, args[71])
+	assert.Equal(t, "00", args[72])
+	assert.Nil(t, args[73])
+	createdAt, ok := args[74].(time.Time)
 	require.True(t, ok)
 	assert.True(t, createdAt.Equal(auth.CreatedAt))
 	assert.Equal(t, time.UTC, createdAt.Location())
+}
+
+func TestInsertNullableFieldsAndDeclineDecision(t *testing.T) {
+	state := &fakeState{}
+	repo := NewAuthorizationRepository(openFakeDB(t, state))
+	auth := sampleAuthorization(t)
+	minimalJSON := `{
+	  "id": "2222",
+	  "entity": "transaction",
+	  "fields": {
+	    "mti": "0100",
+	    "card_id": 1,
+	    "account_id": 2,
+	    "amount_local": 5,
+	    "amount_settlement": 5,
+	    "transaction_timestamp": "2026-12-27 12:00:00",
+	    "processing_code": "00",
+	    "currency": "986",
+	    "cardholder_postal_code": "12345",
+	    "authorization_code": "ABCD12",
+	    "response_code": "51",
+	    "original_network_data": {},
+	    "cardholder_street_number": "1",
+	    "cardholder_street_address": "Street"
+	  }
+	}`
+	var req domain.PismoRequest
+	require.NoError(t, json.Unmarshal([]byte(minimalJSON), &req))
+	require.NoError(t, req.Validate())
+	auth.Request = req
+	auth.Decision = domain.InsufficientBalanceDecision()
+
+	err := repo.RunInTransaction(context.Background(), func(tx ports.Transaction) error {
+		return tx.Insert(context.Background(), auth)
+	})
+
+	require.NoError(t, err)
+	args := state.committed[0]
+	require.Len(t, args, 75)
+	assert.Equal(t, "2222", args[0])
+	assert.Nil(t, args[5])
+	assert.Equal(t, "5.00", args[6])
+	assert.Equal(t, "5.00", args[7])
+	assert.Nil(t, args[11])
+	assert.Nil(t, args[19])
+	assert.Nil(t, args[24])
+	assert.Equal(t, "51", args[43])
+	assert.Nil(t, args[47])
+	assert.Nil(t, args[48])
+	assert.Equal(t, "{}", args[54])
+	assert.Nil(t, args[58])
+	assert.Nil(t, args[67])
+	assert.Nil(t, args[68])
+	assert.Nil(t, args[69])
+	assert.Nil(t, args[70])
+	assert.Equal(t, false, args[71])
+	assert.Equal(t, "51", args[72])
+	assert.Equal(t, "02", args[73])
 }
 
 func TestRunInTransactionRollbackOnCallbackError(t *testing.T) {
@@ -291,7 +465,7 @@ func TestRunInTransactionRollbackOnCallbackError(t *testing.T) {
 	callbackErr := errors.New("publish failed")
 
 	err := repo.RunInTransaction(context.Background(), func(tx ports.Transaction) error {
-		require.NoError(t, tx.Insert(context.Background(), sampleAuthorization()))
+		require.NoError(t, tx.Insert(context.Background(), sampleAuthorization(t)))
 		return callbackErr
 	})
 
@@ -309,7 +483,7 @@ func TestRunInTransactionDuplicateMapsToErrDuplicate(t *testing.T) {
 	repo := NewAuthorizationRepository(openFakeDB(t, state))
 
 	err := repo.RunInTransaction(context.Background(), func(tx ports.Transaction) error {
-		return tx.Insert(context.Background(), sampleAuthorization())
+		return tx.Insert(context.Background(), sampleAuthorization(t))
 	})
 
 	require.ErrorIs(t, err, domain.ErrDuplicate)
@@ -338,7 +512,7 @@ func TestRunInTransactionCommitError(t *testing.T) {
 	repo := NewAuthorizationRepository(openFakeDB(t, state))
 
 	err := repo.RunInTransaction(context.Background(), func(tx ports.Transaction) error {
-		return tx.Insert(context.Background(), sampleAuthorization())
+		return tx.Insert(context.Background(), sampleAuthorization(t))
 	})
 
 	require.EqualError(t, err, "commit failed")

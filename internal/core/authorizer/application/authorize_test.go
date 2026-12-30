@@ -2,465 +2,418 @@ package application
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/ports"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-const (
-	testAccountID     = "00000000-0000-4000-8000-000000000001"
-	testCorrelationID = "0f4d2b1a-6c3e-4d5f-8a9b-0c1d2e3f4a5b"
-)
+const minimalRequestJSON = `{
+  "id": "1111",
+  "entity": "transaction",
+  "fields": {
+    "mti": "0100",
+    "card_id": 1234,
+    "account_id": 1234,
+    "amount_local": 10,
+    "amount_settlement": 10.5,
+    "transaction_timestamp": "2019-05-09 15:52:00",
+    "processing_code": "003000",
+    "currency": "986",
+    "cardholder_postal_code": "12345",
+    "authorization_code": "ABCD12",
+    "response_code": "00",
+    "original_network_data": {},
+    "cardholder_street_number": "999",
+    "cardholder_street_address": "Production St."
+  },
+  "card_metadata": {
+    "arbitrary": {"nested": true}
+  }
+}`
+
+func sampleRequest(t *testing.T) domain.PismoRequest {
+	t.Helper()
+	var req domain.PismoRequest
+	require.NoError(t, json.Unmarshal([]byte(minimalRequestJSON), &req))
+	require.NoError(t, req.Validate())
+	return req
+}
 
 type fakeRepo struct {
-	calls      *[]string
-	exists     bool
-	queriedIDs []string
-	existsErr  error
-	beginErr   error
-	insertErr  error
-	commitErr  error
-	committed  []domain.Authorization
-	rolledBack bool
+	exists      bool
+	existsErr   error
+	insertErr   error
+	existsCalls int
+	insertCalls int
+	txCalls     int
+	commits     int
+	rollbacks   int
+	inserted    []domain.Authorization
+	committed   []domain.Authorization
+	order       *[]string
 }
 
-func (r *fakeRepo) ExistsByAuthorizationID(ctx context.Context, authorizationID string) (bool, error) {
-	if r.calls != nil {
-		*r.calls = append(*r.calls, "exists")
-	}
-	r.queriedIDs = append(r.queriedIDs, authorizationID)
-	if r.existsErr != nil {
-		return false, r.existsErr
-	}
-	return r.exists, nil
+func (r *fakeRepo) ExistsByAuthorizationID(_ context.Context, _ string) (bool, error) {
+	r.existsCalls++
+	return r.exists, r.existsErr
 }
 
-func (r *fakeRepo) RunInTransaction(ctx context.Context, fn func(tx ports.Transaction) error) error {
-	if r.calls != nil {
-		*r.calls = append(*r.calls, "tx")
-	}
-	if r.beginErr != nil {
-		return r.beginErr
-	}
-	tx := &fakeTx{repo: r, calls: r.calls}
+func (r *fakeRepo) RunInTransaction(_ context.Context, fn func(tx ports.Transaction) error) error {
+	r.txCalls++
+	tx := &fakeTx{repo: r}
 	if err := fn(tx); err != nil {
-		r.rolledBack = true
+		r.rollbacks++
+		if r.order != nil {
+			*r.order = append(*r.order, "rollback")
+		}
 		return err
 	}
-	if r.commitErr != nil {
-		r.rolledBack = true
-		return r.commitErr
-	}
-	if tx.inserted != nil {
-		r.committed = append(r.committed, *tx.inserted)
+	r.commits++
+	r.committed = append(r.committed, tx.pending...)
+	if r.order != nil {
+		*r.order = append(*r.order, "commit")
 	}
 	return nil
 }
 
 type fakeTx struct {
-	repo     *fakeRepo
-	calls    *[]string
-	inserted *domain.Authorization
+	repo    *fakeRepo
+	pending []domain.Authorization
 }
 
-func (t *fakeTx) Insert(ctx context.Context, auth domain.Authorization) error {
-	if t.calls != nil {
-		*t.calls = append(*t.calls, "insert")
+func (t *fakeTx) Insert(_ context.Context, auth domain.Authorization) error {
+	t.repo.insertCalls++
+	if t.repo.order != nil {
+		*t.repo.order = append(*t.repo.order, "insert")
 	}
 	if t.repo.insertErr != nil {
 		return t.repo.insertErr
 	}
-	copyAuth := auth
-	t.inserted = &copyAuth
+	t.repo.inserted = append(t.repo.inserted, auth)
+	t.pending = append(t.pending, auth)
 	return nil
-}
-
-type fakePIN struct {
-	calls    *[]string
-	approved bool
-	err      error
-	onCall   func(context.Context) (bool, error)
-	gotAuth  domain.Authorization
-	gotMeta  ports.RequestMetadata
-}
-
-func (f *fakePIN) AuthenticatePIN(ctx context.Context, auth domain.Authorization, meta ports.RequestMetadata) (bool, error) {
-	if f.calls != nil {
-		*f.calls = append(*f.calls, "pin")
-	}
-	f.gotAuth = auth
-	f.gotMeta = meta
-	if f.onCall != nil {
-		return f.onCall(ctx)
-	}
-	return f.approved, f.err
 }
 
 type fakeFraud struct {
-	calls    *[]string
 	approved bool
 	err      error
-	onCall   func(context.Context) (bool, error)
-	gotAuth  domain.Authorization
+	fn       func(ctx context.Context, req domain.PismoRequest) (bool, error)
+	calls    int
+	gotReq   domain.PismoRequest
 	gotMeta  ports.RequestMetadata
+	order    *[]string
 }
 
-func (f *fakeFraud) EvaluateFraud(ctx context.Context, auth domain.Authorization, meta ports.RequestMetadata) (bool, error) {
-	if f.calls != nil {
-		*f.calls = append(*f.calls, "fraud")
-	}
-	f.gotAuth = auth
+func (f *fakeFraud) EvaluateFraud(ctx context.Context, req domain.PismoRequest, meta ports.RequestMetadata) (bool, error) {
+	f.calls++
+	f.gotReq = req
 	f.gotMeta = meta
-	if f.onCall != nil {
-		return f.onCall(ctx)
+	if f.order != nil {
+		*f.order = append(*f.order, "fraud")
+	}
+	if f.fn != nil {
+		return f.fn(ctx, req)
 	}
 	return f.approved, f.err
 }
 
-type fakeCard struct {
-	calls     *[]string
-	accountID string
-	err       error
-	onCall    func(context.Context) (string, error)
-	gotPan    string
-	gotMeta   ports.RequestMetadata
-}
-
-func (f *fakeCard) LookupAccountID(ctx context.Context, pan string, meta ports.RequestMetadata) (string, error) {
-	if f.calls != nil {
-		*f.calls = append(*f.calls, "card")
-	}
-	f.gotPan = pan
-	f.gotMeta = meta
-	if f.onCall != nil {
-		return f.onCall(ctx)
-	}
-	return f.accountID, f.err
-}
-
 type fakeBalance struct {
-	calls   *[]string
 	err     error
-	onCall  func(context.Context) error
+	fn      func(ctx context.Context, req ports.BalanceBlockRequest) error
+	calls   int
 	gotReq  ports.BalanceBlockRequest
 	gotMeta ports.RequestMetadata
+	order   *[]string
 }
 
-func (f *fakeBalance) Block(ctx context.Context, req ports.BalanceBlockRequest, meta ports.RequestMetadata) error {
-	if f.calls != nil {
-		*f.calls = append(*f.calls, "balance")
+func (b *fakeBalance) Block(ctx context.Context, req ports.BalanceBlockRequest, meta ports.RequestMetadata) error {
+	b.calls++
+	b.gotReq = req
+	b.gotMeta = meta
+	if b.order != nil {
+		*b.order = append(*b.order, "balance")
 	}
-	f.gotReq = req
-	f.gotMeta = meta
-	if f.onCall != nil {
-		return f.onCall(ctx)
+	if b.fn != nil {
+		return b.fn(ctx, req)
 	}
-	return f.err
+	return b.err
 }
 
 type fakePublisher struct {
-	calls     *[]string
-	err       error
-	onCall    func(context.Context, domain.Authorization) error
-	published []domain.Authorization
-	metas     []ports.RequestMetadata
+	err     error
+	fn      func(ctx context.Context, auth domain.Authorization) error
+	calls   int
+	gotAuth domain.Authorization
+	gotMeta ports.RequestMetadata
+	order   *[]string
 }
 
-func (f *fakePublisher) Publish(ctx context.Context, auth domain.Authorization, meta ports.RequestMetadata) error {
-	if f.calls != nil {
-		*f.calls = append(*f.calls, "publish")
+func (p *fakePublisher) Publish(ctx context.Context, auth domain.Authorization, meta ports.RequestMetadata) error {
+	p.calls++
+	p.gotAuth = auth
+	p.gotMeta = meta
+	if p.order != nil {
+		*p.order = append(*p.order, "publish")
 	}
-	if f.onCall != nil {
-		if err := f.onCall(ctx, auth); err != nil {
-			return err
-		}
+	if p.fn != nil {
+		return p.fn(ctx, auth)
 	}
-	if f.err != nil {
-		return f.err
-	}
-	f.published = append(f.published, auth)
-	f.metas = append(f.metas, meta)
-	return nil
+	return p.err
 }
 
-func validAuthorizeInput() ports.AuthorizeInput {
+type flow struct {
+	repo      *fakeRepo
+	fraud     *fakeFraud
+	balance   *fakeBalance
+	publisher *fakePublisher
+	useCase   *AuthorizeUseCase
+	order     []string
+	now       time.Time
+}
+
+func newFlow() *flow {
+	order := []string{}
+	f := &flow{
+		repo:      &fakeRepo{order: &order},
+		fraud:     &fakeFraud{order: &order},
+		balance:   &fakeBalance{order: &order},
+		publisher: &fakePublisher{order: &order},
+		order:     order,
+		now:       time.Date(2026, 12, 30, 12, 0, 0, 123000000, time.UTC),
+	}
+	f.useCase = NewAuthorizeUseCase(f.repo, f.fraud, f.balance, f.publisher)
+	f.useCase.now = func() time.Time { return f.now }
+	f.useCase.newCorrID = func() string { return "0f4d2b1a-6c3e-4d5f-8a9b-0c1d2e3f4a5b" }
+	return f
+}
+
+func (f *flow) syncOrder() {
+	f.repo.order = &f.order
+	f.fraud.order = &f.order
+	f.balance.order = &f.order
+	f.publisher.order = &f.order
+}
+
+func sampleInput(t *testing.T) ports.AuthorizeInput {
+	t.Helper()
 	return ports.AuthorizeInput{
-		AuthorizationInput: domain.AuthorizationInput{
-			MTI:                      "0100",
-			PAN:                      "4111111111111111",
-			ProcessingCode:           "003000",
-			TransactionAmount:        1234,
-			TransmissionDateTime:     "1227120000",
-			STAN:                     "000123",
-			LocalTimeDate:            "1200001227",
-			ExpirationDate:           "3012",
-			MCC:                      "5411",
-			POSEntryMode:             "051",
-			CardSequenceNumber:       "001",
-			POSConditionCode:         "00",
-			Track2Data:               "4111111111111111=30121010000000000000",
-			RRN:                      "123456789012",
-			TerminalID:               "TERM0001",
-			MerchantID:               "MERCHANT0000001",
-			CardAcceptorNameLocation: "LOJA EXEMPLO SAO PAULO BR",
-			CurrencyCode:             "986",
-			PinData:                  "ABCDEF0123456789",
-			ICCEMVSystemRelatedData:  "9F2608A1B2C3D4E5F607",
-		},
-		XCID:    "cid-123",
+		Request: sampleRequest(t),
+		XCID:    "cid-1",
 		XTenant: "TN-12345678",
 	}
 }
 
-type testHarness struct {
-	calls     *[]string
-	repo      *fakeRepo
-	pin       *fakePIN
-	fraud     *fakeFraud
-	card      *fakeCard
-	balance   *fakeBalance
-	publisher *fakePublisher
-	uc        *AuthorizeUseCase
-}
+func TestAuthorizeApprovedFlow(t *testing.T) {
+	f := newFlow()
+	f.syncOrder()
+	f.fraud.approved = true
 
-func newHarness() *testHarness {
-	calls := &[]string{}
-	h := &testHarness{calls: calls}
-	h.repo = &fakeRepo{calls: calls}
-	h.pin = &fakePIN{calls: calls, approved: true}
-	h.fraud = &fakeFraud{calls: calls, approved: true}
-	h.card = &fakeCard{calls: calls, accountID: testAccountID}
-	h.balance = &fakeBalance{calls: calls}
-	h.publisher = &fakePublisher{calls: calls}
-	h.uc = NewAuthorizeUseCase(h.repo, h.pin, h.fraud, h.card, h.balance, h.publisher)
-	fixedTime := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
-	h.uc.now = func() time.Time { return fixedTime }
-	h.uc.newAuthID = func() (string, error) { return "ABC123", nil }
-	h.uc.newCorrID = func() string { return testCorrelationID }
-	return h
-}
-
-func TestAuthorizeApproved(t *testing.T) {
-	h := newHarness()
-	fixedTime := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
-
-	result, err := h.uc.Authorize(context.Background(), validAuthorizeInput())
+	result, err := f.useCase.Authorize(context.Background(), sampleInput(t))
 
 	require.NoError(t, err)
-	assert.Equal(t, ports.AuthorizeResult{ResponseMTI: "0110", AuthorizationIDResponse: "ABC123", ResponseCode: "00"}, result)
-	assert.Equal(t, []string{"exists", "pin", "fraud", "card", "balance", "tx", "insert", "publish"}, *h.calls)
-	require.Len(t, h.repo.queriedIDs, 1)
-	assert.Equal(t, "7f3583d1-5f41-513b-83f6-6d5a2922162c", h.repo.queriedIDs[0])
-	require.Len(t, h.repo.committed, 1)
-	saved := h.repo.committed[0]
-	assert.Equal(t, "7f3583d1-5f41-513b-83f6-6d5a2922162c", saved.AuthorizationID)
-	assert.Equal(t, "ABC123", saved.AuthorizationIDResponse)
-	assert.Equal(t, "00", saved.ResponseCode)
-	assert.Equal(t, fixedTime, saved.CreatedAt)
-	assert.Equal(t, time.UTC, saved.CreatedAt.Location())
-	assert.Equal(t, "0100", saved.MTI)
-	assert.Equal(t, "4111111111111111", saved.PAN)
-	assert.Equal(t, int64(1234), saved.TransactionAmount)
-	assert.Equal(t, "003000", saved.ProcessingCode)
+	assert.Equal(t, ports.AuthorizeResult{
+		IsApproved:   true,
+		ResponseCode: "00",
+	}, result)
+	assert.Equal(t, []string{"fraud", "balance", "insert", "publish", "commit"}, f.order)
 
-	require.Len(t, h.publisher.published, 1)
-	assert.Equal(t, saved, h.publisher.published[0])
-	require.Len(t, h.publisher.metas, 1)
-	assert.Equal(t, ports.RequestMetadata{CID: "cid-123", Tenant: "TN-12345678"}, h.publisher.metas[0])
+	assert.Equal(t, 1, f.repo.existsCalls)
+	assert.Equal(t, 1, f.fraud.calls)
+	assert.Equal(t, "1111", f.fraud.gotReq.ID)
+	assert.Equal(t, "transaction", f.fraud.gotReq.Entity)
+	assert.Equal(t, "003000", f.fraud.gotReq.Fields.ProcessingCode)
+	assert.JSONEq(t, `{"arbitrary":{"nested":true}}`, string(f.fraud.gotReq.CardMetadata))
+	assert.Equal(t, ports.RequestMetadata{CID: "cid-1", Tenant: "TN-12345678"}, f.fraud.gotMeta)
 
-	assert.Equal(t, ports.RequestMetadata{CID: "cid-123", Tenant: "TN-12345678"}, h.pin.gotMeta)
-	assert.Equal(t, ports.RequestMetadata{CID: "cid-123", Tenant: "TN-12345678"}, h.fraud.gotMeta)
-	assert.Equal(t, ports.RequestMetadata{CID: "cid-123", Tenant: "TN-12345678"}, h.card.gotMeta)
-	assert.Equal(t, ports.RequestMetadata{CID: "cid-123", Tenant: "TN-12345678"}, h.balance.gotMeta)
-	assert.Equal(t, "4111111111111111", h.card.gotPan)
-	assert.Equal(t, ports.BalanceBlockRequest{
-		CorrelationID:  testCorrelationID,
-		ProcessingCode: "003000",
-		AccountID:      testAccountID,
-		OrgID:          "TN-12345678",
-		Amount:         "12.34",
-	}, h.balance.gotReq)
+	assert.Equal(t, 1, f.balance.calls)
+	assert.Equal(t, "003000", f.balance.gotReq.ProcessingCode)
+	assert.Equal(t, "1234", f.balance.gotReq.AccountID)
+	assert.Equal(t, "TN-12345678", f.balance.gotReq.OrgID)
+	assert.Equal(t, "10.50", f.balance.gotReq.Amount)
+	_, err = uuid.Parse(f.balance.gotReq.CorrelationID)
+	assert.NoError(t, err)
+	assert.Equal(t, ports.RequestMetadata{CID: "cid-1", Tenant: "TN-12345678"}, f.balance.gotMeta)
+
+	assert.Equal(t, 1, f.repo.txCalls)
+	assert.Equal(t, 1, f.repo.commits)
+	assert.Equal(t, 0, f.repo.rollbacks)
+	require.Len(t, f.repo.committed, 1)
+	persisted := f.repo.committed[0]
+	assert.Equal(t, "1111", persisted.Request.ID)
+	assert.Equal(t, domain.ApprovedDecision(), persisted.Decision)
+	assert.True(t, persisted.CreatedAt.Equal(f.now))
+
+	assert.Equal(t, 1, f.publisher.calls)
+	assert.Equal(t, persisted, f.publisher.gotAuth)
+	assert.Equal(t, ports.RequestMetadata{CID: "cid-1", Tenant: "TN-12345678"}, f.publisher.gotMeta)
 }
 
-func TestAuthorizeMerchantReturnUsesAuthorizationFlow(t *testing.T) {
-	h := newHarness()
-	input := validAuthorizeInput()
-	input.ProcessingCode = "200000"
+func TestAuthorizeFraudDeniedPersistsWithoutSNS(t *testing.T) {
+	f := newFlow()
+	f.syncOrder()
+	f.fraud.approved = false
 
-	result, err := h.uc.Authorize(context.Background(), input)
+	result, err := f.useCase.Authorize(context.Background(), sampleInput(t))
 
 	require.NoError(t, err)
-	assert.Equal(t, ports.AuthorizeResult{ResponseMTI: "0110", AuthorizationIDResponse: "ABC123", ResponseCode: "00"}, result)
-	assert.Equal(t, []string{"exists", "pin", "fraud", "card", "balance", "tx", "insert", "publish"}, *h.calls)
-	require.Len(t, h.repo.committed, 1)
-	saved := h.repo.committed[0]
-	assert.Equal(t, "0100", saved.MTI)
-	assert.Equal(t, "200000", saved.ProcessingCode)
-	assert.Equal(t, int64(1234), saved.TransactionAmount)
-	assert.Equal(t, ports.BalanceBlockRequest{
-		CorrelationID:  testCorrelationID,
-		ProcessingCode: "200000",
-		AccountID:      testAccountID,
-		OrgID:          "TN-12345678",
-		Amount:         "12.34",
-	}, h.balance.gotReq)
+	assert.Equal(t, ports.AuthorizeResult{
+		IsApproved:         false,
+		ResponseCode:       "05",
+		MerchantDenialCode: "03",
+	}, result)
+	assert.Equal(t, []string{"fraud", "insert", "commit"}, f.order)
+	assert.Equal(t, 0, f.balance.calls)
+	assert.Equal(t, 0, f.publisher.calls)
+	assert.Equal(t, 1, f.repo.commits)
+	require.Len(t, f.repo.committed, 1)
+	assert.Equal(t, domain.FraudDeniedDecision(), f.repo.committed[0].Decision)
 }
 
-func TestAuthorizeMTI0400UsesAuthorizationFlow(t *testing.T) {
-	h := newHarness()
-	input := validAuthorizeInput()
-	input.MTI = "0400"
+func TestAuthorizeInsufficientBalancePersistsWithoutSNS(t *testing.T) {
+	f := newFlow()
+	f.syncOrder()
+	f.fraud.approved = true
+	f.balance.err = domain.ErrInsufficientBalance
 
-	result, err := h.uc.Authorize(context.Background(), input)
+	result, err := f.useCase.Authorize(context.Background(), sampleInput(t))
 
 	require.NoError(t, err)
-	assert.Equal(t, ports.AuthorizeResult{ResponseMTI: "0410", AuthorizationIDResponse: "ABC123", ResponseCode: "00"}, result)
-	assert.Equal(t, []string{"exists", "pin", "fraud", "card", "balance", "tx", "insert", "publish"}, *h.calls)
-	require.Len(t, h.repo.queriedIDs, 1)
-	assert.Equal(t, "0400", h.pin.gotAuth.MTI)
-	assert.Equal(t, "0400", h.fraud.gotAuth.MTI)
-
-	require.Len(t, h.repo.committed, 1)
-	saved := h.repo.committed[0]
-	assert.Equal(t, "0400", saved.MTI)
-	assert.Equal(t, saved.ComputeAuthorizationID(), h.repo.queriedIDs[0])
-	assert.NotEqual(t, "7f3583d1-5f41-513b-83f6-6d5a2922162c", saved.AuthorizationID)
-	assert.Equal(t, "ABC123", saved.AuthorizationIDResponse)
-	assert.Equal(t, "00", saved.ResponseCode)
-
-	require.Len(t, h.publisher.published, 1)
-	assert.Equal(t, "0400", h.publisher.published[0].MTI)
-	assert.Equal(t, ports.RequestMetadata{CID: "cid-123", Tenant: "TN-12345678"}, h.publisher.metas[0])
-	assert.Equal(t, ports.BalanceBlockRequest{
-		CorrelationID:  testCorrelationID,
-		ProcessingCode: "003000",
-		AccountID:      testAccountID,
-		OrgID:          "TN-12345678",
-		Amount:         "12.34",
-	}, h.balance.gotReq)
+	assert.Equal(t, ports.AuthorizeResult{
+		IsApproved:         false,
+		ResponseCode:       "51",
+		MerchantDenialCode: "02",
+	}, result)
+	assert.Equal(t, []string{"fraud", "balance", "insert", "commit"}, f.order)
+	assert.Equal(t, 0, f.publisher.calls)
+	assert.Equal(t, 1, f.repo.commits)
+	require.Len(t, f.repo.committed, 1)
+	assert.Equal(t, domain.InsufficientBalanceDecision(), f.repo.committed[0].Decision)
 }
 
-func TestAuthorizeValidationFailureHasNoSideEffects(t *testing.T) {
-	h := newHarness()
-	input := validAuthorizeInput()
-	input.PAN = ""
+func TestAuthorizeDuplicateBeforeIntegrations(t *testing.T) {
+	f := newFlow()
+	f.repo.exists = true
 
-	result, err := h.uc.Authorize(context.Background(), input)
+	result, err := f.useCase.Authorize(context.Background(), sampleInput(t))
+
+	require.NoError(t, err)
+	assert.Equal(t, ports.AuthorizeResult{
+		IsApproved:         false,
+		ResponseCode:       "94",
+		MerchantDenialCode: "03",
+	}, result)
+	assert.Equal(t, 1, f.repo.existsCalls)
+	assert.Equal(t, 0, f.fraud.calls)
+	assert.Equal(t, 0, f.balance.calls)
+	assert.Equal(t, 0, f.repo.txCalls)
+	assert.Equal(t, 0, f.publisher.calls)
+}
+
+func TestAuthorizeDuplicateOnInsert1062(t *testing.T) {
+	f := newFlow()
+	f.syncOrder()
+	f.fraud.approved = true
+	f.repo.insertErr = domain.ErrDuplicate
+
+	result, err := f.useCase.Authorize(context.Background(), sampleInput(t))
+
+	require.NoError(t, err)
+	assert.Equal(t, ports.AuthorizeResult{
+		IsApproved:         false,
+		ResponseCode:       "94",
+		MerchantDenialCode: "03",
+	}, result)
+	assert.Equal(t, []string{"fraud", "balance", "insert", "rollback"}, f.order)
+	assert.Equal(t, 0, f.publisher.calls)
+	assert.Equal(t, 0, f.repo.commits)
+	assert.Equal(t, 1, f.repo.rollbacks)
+	assert.Empty(t, f.repo.committed)
+}
+
+func TestAuthorizeFraudDeniedDuplicateOnInsert(t *testing.T) {
+	f := newFlow()
+	f.fraud.approved = false
+	f.repo.insertErr = domain.ErrDuplicate
+
+	result, err := f.useCase.Authorize(context.Background(), sampleInput(t))
+
+	require.NoError(t, err)
+	assert.Equal(t, ports.AuthorizeResult{
+		IsApproved:         false,
+		ResponseCode:       "94",
+		MerchantDenialCode: "03",
+	}, result)
+	assert.Equal(t, 0, f.publisher.calls)
+	assert.Equal(t, 0, f.repo.commits)
+	assert.Equal(t, 1, f.repo.rollbacks)
+}
+
+func TestAuthorizeValidationErrorHasNoSideEffects(t *testing.T) {
+	f := newFlow()
+	req := sampleRequest(t)
+	req.Fields.MTI = ""
+
+	_, err := f.useCase.Authorize(context.Background(), ports.AuthorizeInput{Request: req})
 
 	require.Error(t, err)
-	assert.ErrorIs(t, err, domain.ErrValidation)
-	var verr *domain.ValidationError
-	require.True(t, errors.As(err, &verr))
-	assert.Equal(t, "pan", verr.Field)
-	assert.Equal(t, ports.AuthorizeResult{}, result)
-	assert.Empty(t, *h.calls)
-	assert.Empty(t, h.repo.committed)
-	assert.Empty(t, h.publisher.published)
+	var validationErr *domain.ValidationError
+	require.ErrorAs(t, err, &validationErr)
+	assert.Equal(t, "mti", validationErr.Field)
+	assert.Equal(t, 0, f.repo.existsCalls)
+	assert.Equal(t, 0, f.fraud.calls)
+	assert.Equal(t, 0, f.balance.calls)
+	assert.Equal(t, 0, f.repo.txCalls)
+	assert.Equal(t, 0, f.publisher.calls)
 }
 
-func TestAuthorizeBusinessRefusals(t *testing.T) {
-	tests := []struct {
-		name      string
-		configure func(*testHarness)
-		wantCode  string
-		wantCalls []string
-	}{
-		{
-			name:      "invalid pin",
-			configure: func(h *testHarness) { h.pin.approved = false },
-			wantCode:  "55",
-			wantCalls: []string{"exists", "pin"},
-		},
-		{
-			name:      "fraud denied",
-			configure: func(h *testHarness) { h.fraud.approved = false },
-			wantCode:  "05",
-			wantCalls: []string{"exists", "pin", "fraud"},
-		},
-		{
-			name:      "card not found",
-			configure: func(h *testHarness) { h.card.err = domain.ErrCardNotFound },
-			wantCode:  "05",
-			wantCalls: []string{"exists", "pin", "fraud", "card"},
-		},
-		{
-			name:      "insufficient balance",
-			configure: func(h *testHarness) { h.balance.err = domain.ErrInsufficientBalance },
-			wantCode:  "51",
-			wantCalls: []string{"exists", "pin", "fraud", "card", "balance"},
-		},
-	}
+func TestAuthorizeDuplicateCheckError(t *testing.T) {
+	f := newFlow()
+	f.repo.existsErr = errors.New("db down")
 
+	_, err := f.useCase.Authorize(context.Background(), sampleInput(t))
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrInternal)
+	assert.Equal(t, 0, f.fraud.calls)
+	assert.Equal(t, 0, f.repo.txCalls)
+}
+
+func TestAuthorizeFraudTechnicalErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"timeout", context.DeadlineExceeded, domain.ErrDependencyTimeout},
+		{"unavailable", domain.ErrDependencyUnavailable, domain.ErrDependencyUnavailable},
+		{"invalid response", domain.ErrInvalidDependencyResponse, domain.ErrInvalidDependencyResponse},
+		{"internal", errors.New("boom"), domain.ErrInternal},
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := newHarness()
-			tt.configure(h)
+			f := newFlow()
+			f.fraud.err = tt.err
 
-			result, err := h.uc.Authorize(context.Background(), validAuthorizeInput())
+			_, err := f.useCase.Authorize(context.Background(), sampleInput(t))
 
-			require.NoError(t, err)
-			assert.Equal(t, ports.AuthorizeResult{ResponseMTI: "0110", ResponseCode: tt.wantCode}, result)
-			assert.Equal(t, tt.wantCalls, *h.calls)
-			assert.Empty(t, h.repo.committed)
-			assert.Empty(t, h.publisher.published)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, tt.want)
+			assert.Equal(t, 0, f.balance.calls)
+			assert.Equal(t, 0, f.repo.txCalls)
+			assert.Equal(t, 0, f.publisher.calls)
 		})
 	}
 }
 
-func TestAuthorizeDuplicate(t *testing.T) {
-	t.Run("pre-existing duplicate skips integrations", func(t *testing.T) {
-		h := newHarness()
-		h.repo.exists = true
-
-		result, err := h.uc.Authorize(context.Background(), validAuthorizeInput())
-
-		require.NoError(t, err)
-		assert.Equal(t, ports.AuthorizeResult{ResponseMTI: "0110", ResponseCode: "94"}, result)
-		assert.Equal(t, []string{"exists"}, *h.calls)
-		assert.Empty(t, h.repo.committed)
-		assert.Empty(t, h.publisher.published)
-	})
-
-	t.Run("unique key race on insert", func(t *testing.T) {
-		h := newHarness()
-		h.repo.insertErr = domain.ErrDuplicate
-
-		result, err := h.uc.Authorize(context.Background(), validAuthorizeInput())
-
-		require.NoError(t, err)
-		assert.Equal(t, ports.AuthorizeResult{ResponseMTI: "0110", ResponseCode: "94"}, result)
-		assert.Equal(t, []string{"exists", "pin", "fraud", "card", "balance", "tx", "insert"}, *h.calls)
-		assert.True(t, h.repo.rolledBack)
-		assert.Empty(t, h.repo.committed)
-		assert.Empty(t, h.publisher.published)
-	})
-}
-
-func TestAuthorizeRefusalAllowsRetry(t *testing.T) {
-	h := newHarness()
-	h.pin.approved = false
-
-	first, err := h.uc.Authorize(context.Background(), validAuthorizeInput())
-	require.NoError(t, err)
-	assert.Equal(t, ports.AuthorizeResult{ResponseMTI: "0110", ResponseCode: "55"}, first)
-	assert.Empty(t, h.repo.committed)
-
-	h.pin.approved = true
-	second, err := h.uc.Authorize(context.Background(), validAuthorizeInput())
-	require.NoError(t, err)
-	assert.Equal(t, ports.AuthorizeResult{ResponseMTI: "0110", AuthorizationIDResponse: "ABC123", ResponseCode: "00"}, second)
-	require.Len(t, h.repo.committed, 1)
-	require.Len(t, h.publisher.published, 1)
-}
-
-func TestAuthorizeIntegrationFailureMapping(t *testing.T) {
-	services := []string{"pin", "fraud", "card", "balance"}
-	failures := []struct {
+func TestAuthorizeBalanceTechnicalErrors(t *testing.T) {
+	tests := []struct {
 		name string
 		err  error
 		want error
@@ -468,158 +421,118 @@ func TestAuthorizeIntegrationFailureMapping(t *testing.T) {
 		{"timeout", domain.ErrDependencyTimeout, domain.ErrDependencyTimeout},
 		{"unavailable", domain.ErrDependencyUnavailable, domain.ErrDependencyUnavailable},
 		{"invalid response", domain.ErrInvalidDependencyResponse, domain.ErrInvalidDependencyResponse},
+		{"internal", errors.New("boom"), domain.ErrInternal},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFlow()
+			f.fraud.approved = true
+			f.balance.err = tt.err
 
-	for _, service := range services {
-		for _, failure := range failures {
-			t.Run(service+" "+failure.name, func(t *testing.T) {
-				h := newHarness()
-				switch service {
-				case "pin":
-					h.pin.err = failure.err
-				case "fraud":
-					h.fraud.err = failure.err
-				case "card":
-					h.card.err = failure.err
-				case "balance":
-					h.balance.err = failure.err
-				}
+			_, err := f.useCase.Authorize(context.Background(), sampleInput(t))
 
-				result, err := h.uc.Authorize(context.Background(), validAuthorizeInput())
-
-				require.Error(t, err)
-				assert.ErrorIs(t, err, failure.want)
-				assert.Equal(t, ports.AuthorizeResult{}, result)
-				assert.Empty(t, h.repo.committed)
-				assert.Empty(t, h.publisher.published)
-				assert.False(t, h.repo.rolledBack)
-			})
-		}
+			require.Error(t, err)
+			assert.ErrorIs(t, err, tt.want)
+			assert.Equal(t, 0, f.repo.txCalls)
+			assert.Equal(t, 0, f.publisher.calls)
+		})
 	}
 }
 
-func TestAuthorizeInternalFailures(t *testing.T) {
-	t.Run("duplicate check database error", func(t *testing.T) {
-		h := newHarness()
-		h.repo.existsErr = errors.New("db down")
+func TestAuthorizePublishFailureRollsBack(t *testing.T) {
+	f := newFlow()
+	f.syncOrder()
+	f.fraud.approved = true
+	f.publisher.err = errors.New("sns down")
 
-		result, err := h.uc.Authorize(context.Background(), validAuthorizeInput())
-
-		require.Error(t, err)
-		assert.ErrorIs(t, err, domain.ErrInternal)
-		assert.Equal(t, ports.AuthorizeResult{}, result)
-		assert.Equal(t, []string{"exists"}, *h.calls)
-		assert.Empty(t, h.repo.committed)
-		assert.Empty(t, h.publisher.published)
-	})
-
-	t.Run("id generation error", func(t *testing.T) {
-		h := newHarness()
-		h.uc.newAuthID = func() (string, error) { return "", errors.New("rand failed") }
-
-		result, err := h.uc.Authorize(context.Background(), validAuthorizeInput())
-
-		require.Error(t, err)
-		assert.ErrorIs(t, err, domain.ErrInternal)
-		assert.Equal(t, ports.AuthorizeResult{}, result)
-		assert.Equal(t, []string{"exists", "pin", "fraud", "card", "balance"}, *h.calls)
-		assert.Empty(t, h.repo.committed)
-		assert.Empty(t, h.publisher.published)
-	})
-
-	t.Run("insert database error", func(t *testing.T) {
-		h := newHarness()
-		h.repo.insertErr = errors.New("insert failed")
-
-		result, err := h.uc.Authorize(context.Background(), validAuthorizeInput())
-
-		require.Error(t, err)
-		assert.ErrorIs(t, err, domain.ErrInternal)
-		assert.Equal(t, ports.AuthorizeResult{}, result)
-		assert.True(t, h.repo.rolledBack)
-		assert.Empty(t, h.repo.committed)
-		assert.Empty(t, h.publisher.published)
-	})
-
-	t.Run("commit error", func(t *testing.T) {
-		h := newHarness()
-		h.repo.commitErr = errors.New("commit failed")
-
-		result, err := h.uc.Authorize(context.Background(), validAuthorizeInput())
-
-		require.Error(t, err)
-		assert.ErrorIs(t, err, domain.ErrInternal)
-		assert.Equal(t, ports.AuthorizeResult{}, result)
-		assert.True(t, h.repo.rolledBack)
-		assert.Empty(t, h.repo.committed)
-	})
-}
-
-func TestAuthorizeSNSPublishFailureRollsBack(t *testing.T) {
-	h := newHarness()
-	h.publisher.err = errors.New("sns down")
-
-	result, err := h.uc.Authorize(context.Background(), validAuthorizeInput())
+	_, err := f.useCase.Authorize(context.Background(), sampleInput(t))
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, domain.ErrDependencyUnavailable)
-	assert.Equal(t, ports.AuthorizeResult{}, result)
-	assert.True(t, h.repo.rolledBack)
-	assert.Empty(t, h.repo.committed)
-	assert.Empty(t, h.publisher.published)
+	assert.Equal(t, []string{"fraud", "balance", "insert", "publish", "rollback"}, f.order)
+	assert.Equal(t, 0, f.repo.commits)
+	assert.Equal(t, 1, f.repo.rollbacks)
+	assert.Empty(t, f.repo.committed)
 }
 
-func TestAuthorizeDeadlineExceeded(t *testing.T) {
-	t.Run("cancelled before any external call", func(t *testing.T) {
-		h := newHarness()
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
+func TestAuthorizePublishTimeoutRollsBack(t *testing.T) {
+	f := newFlow()
+	f.fraud.approved = true
+	f.publisher.err = context.DeadlineExceeded
 
-		result, err := h.uc.Authorize(ctx, validAuthorizeInput())
+	_, err := f.useCase.Authorize(context.Background(), sampleInput(t))
 
-		require.Error(t, err)
-		assert.ErrorIs(t, err, domain.ErrDependencyTimeout)
-		assert.Equal(t, ports.AuthorizeResult{}, result)
-		assert.Empty(t, *h.calls)
-		assert.Empty(t, h.repo.committed)
-		assert.Empty(t, h.publisher.published)
-	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrDependencyTimeout)
+	assert.Equal(t, 0, f.repo.commits)
+	assert.Equal(t, 1, f.repo.rollbacks)
+}
 
-	t.Run("deadline during external call stops flow", func(t *testing.T) {
-		h := newHarness()
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		h.pin.onCall = func(context.Context) (bool, error) {
-			cancel()
-			return false, domain.ErrDependencyTimeout
-		}
+func TestAuthorizeInsertTimeoutRollsBack(t *testing.T) {
+	f := newFlow()
+	f.fraud.approved = true
+	f.repo.insertErr = context.DeadlineExceeded
 
-		result, err := h.uc.Authorize(ctx, validAuthorizeInput())
+	_, err := f.useCase.Authorize(context.Background(), sampleInput(t))
 
-		require.Error(t, err)
-		assert.ErrorIs(t, err, domain.ErrDependencyTimeout)
-		assert.Equal(t, ports.AuthorizeResult{}, result)
-		assert.Equal(t, []string{"exists", "pin"}, *h.calls)
-		assert.Empty(t, h.repo.committed)
-		assert.Empty(t, h.publisher.published)
-	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrDependencyTimeout)
+	assert.Equal(t, 0, f.publisher.calls)
+	assert.Equal(t, 0, f.repo.commits)
+	assert.Equal(t, 1, f.repo.rollbacks)
+}
 
-	t.Run("deadline during SNS publish rolls back", func(t *testing.T) {
-		h := newHarness()
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		h.publisher.onCall = func(context.Context, domain.Authorization) error {
-			cancel()
-			return domain.ErrDependencyTimeout
-		}
+func TestAuthorizeDeclinePersistError(t *testing.T) {
+	f := newFlow()
+	f.fraud.approved = false
+	f.repo.insertErr = errors.New("insert failed")
 
-		result, err := h.uc.Authorize(ctx, validAuthorizeInput())
+	_, err := f.useCase.Authorize(context.Background(), sampleInput(t))
 
-		require.Error(t, err)
-		assert.ErrorIs(t, err, domain.ErrDependencyTimeout)
-		assert.Equal(t, ports.AuthorizeResult{}, result)
-		assert.True(t, h.repo.rolledBack)
-		assert.Empty(t, h.repo.committed)
-		assert.Empty(t, h.publisher.published)
-	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrInternal)
+	assert.Equal(t, 0, f.publisher.calls)
+	assert.Equal(t, 0, f.repo.commits)
+}
+
+func TestAuthorizeDeadlineCancelsProcessing(t *testing.T) {
+	f := newFlow()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	var deadline time.Time
+	f.fraud.fn = func(ctx context.Context, _ domain.PismoRequest) (bool, error) {
+		deadline, _ = ctx.Deadline()
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
+
+	start := time.Now()
+	_, err := f.useCase.Authorize(ctx, sampleInput(t))
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrDependencyTimeout)
+	assert.False(t, deadline.IsZero())
+	assert.False(t, deadline.Before(start))
+	assert.False(t, deadline.After(start.Add(domain.TotalAuthorizationTimeout)))
+	assert.Equal(t, 0, f.balance.calls)
+	assert.Equal(t, 0, f.repo.txCalls)
+	assert.Equal(t, 0, f.publisher.calls)
+}
+
+func TestAuthorizeAlreadyExpiredContext(t *testing.T) {
+	f := newFlow()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := f.useCase.Authorize(ctx, sampleInput(t))
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrDependencyTimeout)
+	assert.Equal(t, 0, f.repo.existsCalls)
+	assert.Equal(t, 0, f.fraud.calls)
+	assert.Equal(t, 0, f.repo.txCalls)
+}
+
+func TestTotalAuthorizationTimeout(t *testing.T) {
+	assert.Equal(t, 2*time.Second, domain.TotalAuthorizationTimeout)
 }

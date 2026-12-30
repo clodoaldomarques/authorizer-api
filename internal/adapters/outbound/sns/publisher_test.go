@@ -45,32 +45,54 @@ func (f *fakeSNS) GetTopicAttributes(ctx context.Context, params *awsSNS.GetTopi
 
 func awsString(s string) *string { return &s }
 
-func sampleAuthorization() domain.Authorization {
+const sampleRequestJSON = `{
+  "id": "1111",
+  "entity": "transaction",
+  "fields": {
+    "mti": "0100",
+    "card_id": 1234,
+    "account_id": 5678,
+    "amount_transaction": 10,
+    "amount_local": 10,
+    "amount_settlement": 10.5,
+    "transaction_timestamp": "2019-05-09 15:52:00",
+    "processing_code": "00",
+    "currency": "986",
+    "card_type": "PLASTIC",
+    "cardholder_postal_code": 12345,
+    "authorization_code": "ABCD12",
+    "incoming_authorization_code": "ABCD12",
+    "response_code": "00",
+    "network_score": "0",
+    "original_network_data": {},
+    "account_type": "30",
+    "validation_results": [{"name": "ARQC", "status": "APPROVED"}],
+    "program_id": 0,
+    "token_id": 1234,
+    "wallet_id": "1234",
+    "cardholder_street_number": 999,
+    "cardholder_street_address": "Production St.",
+    "match_address": true,
+    "match_postal_code": true,
+    "no_address_data": false
+  },
+  "card_metadata": {
+    "arbitrary": {"nested": true},
+    "account_owner_data": [{"account_owner_type": "PRIMARY_OWNER"}],
+    "additional_service_request_data": {"account_name_request": "I"},
+    "additional_service_result_data": {"account_name_request_result": "NAME_MATCH_PERFORMED"}
+  }
+}`
+
+func sampleAuthorization(t *testing.T) domain.Authorization {
+	t.Helper()
+	var req domain.PismoRequest
+	require.NoError(t, json.Unmarshal([]byte(sampleRequestJSON), &req))
+	require.NoError(t, req.Validate())
 	return domain.Authorization{
-		MTI:                      "0100",
-		PAN:                      "4111111111111111",
-		ProcessingCode:           "003000",
-		TransactionAmount:        1234,
-		TransmissionDateTime:     "1227120000",
-		STAN:                     "000123",
-		LocalTimeDate:            "1200001227",
-		ExpirationDate:           "3012",
-		MCC:                      "5411",
-		POSEntryMode:             "051",
-		CardSequenceNumber:       "001",
-		POSConditionCode:         "00",
-		Track2Data:               "4111111111111111=30121010000000000000",
-		RRN:                      "123456789012",
-		TerminalID:               "TERM0001",
-		MerchantID:               "MERCHANT0000001",
-		CardAcceptorNameLocation: "LOJA EXEMPLO SAO PAULO BR",
-		CurrencyCode:             "986",
-		PinData:                  "ABCDEF0123456789",
-		ICCEMVSystemRelatedData:  "9F2608A1B2C3D4E5F607",
-		AuthorizationID:          "7f3583d1-5f41-513b-83f6-6d5a2922162c",
-		AuthorizationIDResponse:  "ABC123",
-		ResponseCode:             "00",
-		CreatedAt:                time.Date(2026, 12, 27, 12, 0, 0, 123000000, time.UTC),
+		Request:   req,
+		Decision:  domain.ApprovedDecision(),
+		CreatedAt: time.Date(2026, 12, 27, 12, 0, 0, 123000000, time.UTC),
 	}
 }
 
@@ -89,7 +111,8 @@ func TestPublisherPublish(t *testing.T) {
 	pub.newID = func() uuid.UUID { return fixedID }
 	pub.now = func() time.Time { return fixedNow }
 
-	err := pub.Publish(context.Background(), sampleAuthorization(), ports.RequestMetadata{
+	auth := sampleAuthorization(t)
+	err := pub.Publish(context.Background(), auth, ports.RequestMetadata{
 		CID:    "cid-123",
 		Tenant: "TN-12345678",
 	})
@@ -107,40 +130,36 @@ func TestPublisherPublish(t *testing.T) {
 	assert.Equal(t, "authorization.approved", envelope.EventType)
 	assert.Equal(t, fixedNow.Format(time.RFC3339), envelope.EventDate)
 
-	assert.Equal(t, "0100", envelope.EventData["mti"])
-	assert.Equal(t, "4111111111111111", envelope.EventData["pan"])
-	assert.Equal(t, "003000", envelope.EventData["processing_code"])
-	assert.Equal(t, float64(1234), envelope.EventData["transaction_amount"])
-	assert.Equal(t, "1227120000", envelope.EventData["transmission_date_time"])
-	assert.Equal(t, "000123", envelope.EventData["stan"])
-	assert.Equal(t, "1200001227", envelope.EventData["local_time_date"])
-	assert.Equal(t, "3012", envelope.EventData["expiration_date"])
-	assert.Equal(t, "5411", envelope.EventData["mcc"])
-	assert.Equal(t, "051", envelope.EventData["pos_entry_mode"])
-	assert.Equal(t, "001", envelope.EventData["card_sequence_number"])
-	assert.Equal(t, "00", envelope.EventData["pos_condition_code"])
-	assert.Equal(t, "4111111111111111=30121010000000000000", envelope.EventData["track_2_data"])
-	assert.Equal(t, "123456789012", envelope.EventData["rrn"])
-	assert.Equal(t, "TERM0001", envelope.EventData["terminal_id"])
-	assert.Equal(t, "MERCHANT0000001", envelope.EventData["merchant_id"])
-	assert.Equal(t, "LOJA EXEMPLO SAO PAULO BR", envelope.EventData["card_acceptor_name_location"])
-	assert.Equal(t, "986", envelope.EventData["currency_code"])
-	assert.Equal(t, "ABCDEF0123456789", envelope.EventData["pin_data"])
-	assert.Equal(t, "9F2608A1B2C3D4E5F607", envelope.EventData["icc_emv_system_related_data"])
-	assert.Equal(t, "7f3583d1-5f41-513b-83f6-6d5a2922162c", envelope.EventData["authorization_id"])
-	assert.Equal(t, "ABC123", envelope.EventData["authorization_id_response"])
+	assert.Equal(t, "1111", envelope.EventData["id"])
+	assert.Equal(t, "transaction", envelope.EventData["entity"])
+	assert.Equal(t, true, envelope.EventData["is_approved"])
 	assert.Equal(t, "00", envelope.EventData["response_code"])
+	assert.NotContains(t, envelope.EventData, "merchant_denial_code")
 	assert.Equal(t, "2026-12-27T12:00:00Z", envelope.EventData["created_at"])
 	assert.Equal(t, "cid-123", envelope.EventData["x_cid"])
 	assert.Equal(t, "TN-12345678", envelope.EventData["x_tenant"])
-	assert.Len(t, envelope.EventData, 26)
+	assert.Len(t, envelope.EventData, 9)
+
+	fields, ok := envelope.EventData["fields"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "0100", fields["mti"])
+	assert.Equal(t, float64(5678), fields["account_id"])
+	assert.Equal(t, "00", fields["response_code"])
+	assert.Equal(t, float64(12345), fields["cardholder_postal_code"])
+	assert.Equal(t, "0", fields["network_score"])
+	assert.Equal(t, "ABCD12", fields["incoming_authorization_code"])
+	assert.NotContains(t, fields, "network_response_code")
+
+	cardMetadata, ok := envelope.EventData["card_metadata"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, map[string]any{"nested": true}, cardMetadata["arbitrary"])
 }
 
 func TestPublisherPublishError(t *testing.T) {
 	fake := &fakeSNS{publishErr: errors.New("sns down")}
 	pub := newPublisher(fake, "topic")
 
-	err := pub.Publish(context.Background(), sampleAuthorization(), ports.RequestMetadata{})
+	err := pub.Publish(context.Background(), sampleAuthorization(t), ports.RequestMetadata{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "sns down")

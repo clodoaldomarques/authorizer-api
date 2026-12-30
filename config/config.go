@@ -25,13 +25,9 @@ type Config struct {
 	AwsSecretAccessKey string
 	SNSTopicARN        string
 
-	AuthServiceURL     string
 	AntifraudURL       string
-	CardAPIURL         string
 	BalancesAPIURL     string
-	AuthServiceTimeout time.Duration
 	AntifraudTimeout   time.Duration
-	CardAPITimeout     time.Duration
 	BalancesAPITimeout time.Duration
 }
 
@@ -56,13 +52,9 @@ func New(options ...Option) *Config {
 			AwsAccessKeyID:     env.GetString("AWS_ACCESS_KEY_ID", ""),
 			AwsSecretAccessKey: env.GetString("AWS_SECRET_ACCESS_KEY", ""),
 			SNSTopicARN:        env.GetString("SNS_TOPIC_ARN", ""),
-			AuthServiceURL:     env.GetString("AUTH_SERVICE_URL", ""),
 			AntifraudURL:       env.GetString("ANTIFRAUD_URL", ""),
-			CardAPIURL:         env.GetString("CARD_API_URL", ""),
 			BalancesAPIURL:     env.GetString("BALANCES_API_URL", ""),
-			AuthServiceTimeout: getDuration("AUTH_SERVICE_TIMEOUT", defaultIntegrationTimeout),
 			AntifraudTimeout:   getDuration("ANTIFRAUD_TIMEOUT", defaultIntegrationTimeout),
-			CardAPITimeout:     getDuration("CARD_API_TIMEOUT", defaultIntegrationTimeout),
 			BalancesAPITimeout: getDuration("BALANCES_API_TIMEOUT", defaultIntegrationTimeout),
 		}
 	})
@@ -152,21 +144,9 @@ func WithSNSTopicARN(value string) Option {
 	}
 }
 
-func WithAuthServiceURL(value string) Option {
-	return func(c *Config) {
-		c.AuthServiceURL = value
-	}
-}
-
 func WithAntifraudURL(value string) Option {
 	return func(c *Config) {
 		c.AntifraudURL = value
-	}
-}
-
-func WithCardAPIURL(value string) Option {
-	return func(c *Config) {
-		c.CardAPIURL = value
 	}
 }
 
@@ -176,21 +156,9 @@ func WithBalancesAPIURL(value string) Option {
 	}
 }
 
-func WithAuthServiceTimeout(value time.Duration) Option {
-	return func(c *Config) {
-		c.AuthServiceTimeout = value
-	}
-}
-
 func WithAntifraudTimeout(value time.Duration) Option {
 	return func(c *Config) {
 		c.AntifraudTimeout = value
-	}
-}
-
-func WithCardAPITimeout(value time.Duration) Option {
-	return func(c *Config) {
-		c.CardAPITimeout = value
 	}
 }
 
@@ -207,13 +175,9 @@ func (c Config) SecretAccessKey() string { return c.AwsSecretAccessKey }
 
 func (c Config) TopicARN() string { return c.SNSTopicARN }
 
-func (c Config) AuthURL() string                { return c.AuthServiceURL }
 func (c Config) FraudURL() string               { return c.AntifraudURL }
-func (c Config) CardURL() string                { return c.CardAPIURL }
 func (c Config) BalancesURL() string            { return c.BalancesAPIURL }
-func (c Config) AuthTimeout() time.Duration     { return c.AuthServiceTimeout }
 func (c Config) FraudTimeout() time.Duration    { return c.AntifraudTimeout }
-func (c Config) CardTimeout() time.Duration     { return c.CardAPITimeout }
 func (c Config) BalancesTimeout() time.Duration { return c.BalancesAPITimeout }
 
 func (c Config) GetMySQLConnectionString() string {

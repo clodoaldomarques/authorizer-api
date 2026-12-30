@@ -38,7 +38,8 @@ func (s *Server) routes() {
 	// tracer interceptor
 	s.http.Use(tracer.Interceptor())
 
-	// logger interceptor: never log request bodies (they contain PAN/PIN/Track2/EMV).
+	// logger interceptor: never log request bodies (they contain Pismo card and
+	// cardholder data, including card_metadata, cvv_data and chip cryptogram).
 	s.http.Use(logger.InterceptorWithConfig(logger.InterceptorConfig{
 		LogRequestBody: false,
 		SkipPaths:      []string{"/health/live", "/health/ready"},

@@ -13,8 +13,6 @@ import (
 	"github.com/clodoaldomarques/authorizer-api/internal/adapters/inbound/http/server"
 	"github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/http/antifraud"
 	"github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/http/balancesapi"
-	"github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/http/cardapi"
-	"github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/http/pinauth"
 	mysqladapter "github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/mysql"
 	snsadapter "github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/sns"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/application"
@@ -49,17 +47,13 @@ func main() {
 	}
 
 	repo := mysqladapter.NewAuthorizationRepository(db)
-	pinClient := pinauth.New(cfg.AuthURL(), cfg.AuthTimeout())
 	fraudClient := antifraud.New(cfg.FraudURL(), cfg.FraudTimeout())
-	cardClient := cardapi.New(cfg.CardURL(), cfg.CardTimeout())
 	balancesClient := balancesapi.New(cfg.BalancesURL(), cfg.BalancesTimeout())
 	publisher := snsadapter.NewPublisher(ctx, cfg)
 
 	useCase := application.NewAuthorizeUseCase(
 		repo,
-		pinClient,
 		fraudClient,
-		cardClient,
 		balancesClient,
 		publisher,
 	)
