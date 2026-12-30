@@ -2,11 +2,13 @@ package domain
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 )
 
@@ -23,24 +25,26 @@ const (
 	ResponseCodeInvalidPIN          = "55"
 	ResponseCodeDuplicate           = "94"
 
-	// MTI values with special business handling.
-	MTIAuthorization = "0100"
-	MTIReversal      = "0400"
+	// authorizationIDNamespace is the fixed UUIDv5 namespace used to derive
+	// the deterministic authorization_id (derived from
+	// UUIDv5(NAMESPACE_URL, "https://github.com/clodoaldomarques/authorizer-api/authorization")).
+	authorizationIDNamespace = "fb28686a-3a0a-54e7-99e6-4ae20c3bce32"
 
 	authorizationIDLength = 6
 )
 
 var (
-	reMTI                   = regexp.MustCompile(`^[0-9]{4}$`)
-	reProcessingCode        = regexp.MustCompile(`^[0-9]{6}$`)
-	reSTAN                  = regexp.MustCompile(`^[0-9]{6}$`)
-	reMCC                   = regexp.MustCompile(`^[0-9]{4}$`)
-	rePOSEntryMode          = regexp.MustCompile(`^[0-9]{3}$`)
-	reCardSequenceNumber    = regexp.MustCompile(`^[0-9]{3}$`)
-	rePOSConditionCode      = regexp.MustCompile(`^[0-9]{2}$`)
-	reRRN                   = regexp.MustCompile(`^[A-Za-z0-9]{12}$`)
-	reCurrencyCode          = regexp.MustCompile(`^[0-9]{3}$`)
-	authorizationIDAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	authorizationIDNamespaceUUID = uuid.MustParse(authorizationIDNamespace)
+	reMTI                        = regexp.MustCompile(`^0[0-9]{3}$`)
+	reProcessingCode             = regexp.MustCompile(`^[0-9]{6}$`)
+	reSTAN                       = regexp.MustCompile(`^[0-9]{6}$`)
+	reMCC                        = regexp.MustCompile(`^[0-9]{4}$`)
+	rePOSEntryMode               = regexp.MustCompile(`^[0-9]{3}$`)
+	reCardSequenceNumber         = regexp.MustCompile(`^[0-9]{3}$`)
+	rePOSConditionCode           = regexp.MustCompile(`^[0-9]{2}$`)
+	reRRN                        = regexp.MustCompile(`^[A-Za-z0-9]{12}$`)
+	reCurrencyCode               = regexp.MustCompile(`^[0-9]{3}$`)
+	authorizationIDAlphabet      = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 )
 
 // AuthorizationInput holds the 20 fields received from the acquirer.
@@ -159,7 +163,7 @@ func (in AuthorizationInput) ToAuthorization() Authorization {
 	}
 }
 
-// Authorization is an approved transaction authorization or reversal.
+// Authorization is an approved transaction authorization.
 type Authorization struct {
 	MTI                      string
 	PAN                      string
@@ -181,42 +185,54 @@ type Authorization struct {
 	CurrencyCode             string
 	PinData                  string
 	ICCEMVSystemRelatedData  string
+	AuthorizationID          string
 	AuthorizationIDResponse  string
 	ResponseCode             string
 	CreatedAt                time.Time
 }
 
-// DuplicateKey identifies an authorization for duplicate detection.
-type DuplicateKey struct {
-	RRN        string
-	STAN       string
-	TerminalID string
-	MerchantID string
-	MTI        string
+type authorizationIDPayload struct {
+	MTI                  string `json:"mti"`
+	ProcessingCode       string `json:"processing_code"`
+	TransactionAmount    int64  `json:"transaction_amount"`
+	TransmissionDateTime string `json:"transmission_date_time"`
+	STAN                 string `json:"stan"`
+	CardSequenceNumber   string `json:"card_sequence_number"`
+	TerminalID           string `json:"terminal_id"`
+	MerchantID           string `json:"merchant_id"`
+	RRN                  string `json:"rrn"`
 }
 
-// DuplicateKey returns the duplicate detection key for the authorization.
-func (a Authorization) DuplicateKey() DuplicateKey {
-	return DuplicateKey{
-		RRN:        a.RRN,
-		STAN:       a.STAN,
-		TerminalID: a.TerminalID,
-		MerchantID: a.MerchantID,
-		MTI:        a.MTI,
+// ComputeAuthorizationID returns the deterministic UUIDv5 authorization_id
+// derived from the fixed namespace and the compact UTF-8 JSON payload of the
+// nine canonical fields.
+func (a Authorization) ComputeAuthorizationID() string {
+	payload := authorizationIDPayload{
+		MTI:                  a.MTI,
+		ProcessingCode:       a.ProcessingCode,
+		TransactionAmount:    a.TransactionAmount,
+		TransmissionDateTime: a.TransmissionDateTime,
+		STAN:                 a.STAN,
+		CardSequenceNumber:   a.CardSequenceNumber,
+		TerminalID:           a.TerminalID,
+		MerchantID:           a.MerchantID,
+		RRN:                  a.RRN,
 	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		// The payload contains only strings and an int64; json.Marshal cannot fail.
+		panic(err)
+	}
+	return uuid.NewSHA1(authorizationIDNamespaceUUID, data).String()
 }
 
-// OriginalKey returns the key used to locate the original authorization of a
-// reversal (MTI 0100 with the same RRN, STAN, terminal and merchant).
-func (a Authorization) OriginalKey() DuplicateKey {
-	key := a.DuplicateKey()
-	key.MTI = MTIAuthorization
-	return key
-}
-
-// IsReversal reports whether the message is a reversal (MTI 0400).
-func (a Authorization) IsReversal() bool {
-	return a.MTI == MTIReversal
+// ResponseMTI derives the ISO 8583 response MTI from a valid request MTI
+// (function position 0 -> 1: 0100 -> 0110, 0200 -> 0210, 0400 -> 0410).
+func ResponseMTI(mti string) string {
+	if !reMTI.MatchString(mti) {
+		return ""
+	}
+	return mti[:2] + "1" + mti[3:]
 }
 
 // AmountBRL converts the integer amount in cents to a decimal in reais.
@@ -229,9 +245,9 @@ func (a Authorization) AmountBRLString() string {
 	return a.AmountBRL().StringFixed(2)
 }
 
-// GenerateAuthorizationID returns a cryptographically random 6 character
+// GenerateAuthorizationIDResponse returns a cryptographically random 6 character
 // uppercase alphanumeric authorization identifier.
-func GenerateAuthorizationID() (string, error) {
+func GenerateAuthorizationIDResponse() (string, error) {
 	maxByte := 256 - (256 % len(authorizationIDAlphabet))
 	out := make([]byte, authorizationIDLength)
 	buf := make([]byte, 1)

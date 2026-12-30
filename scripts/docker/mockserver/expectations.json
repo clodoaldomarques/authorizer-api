@@ -134,7 +134,12 @@
   {
     "httpRequest": {
       "method": "POST",
-      "path": "/v1/balances/accounts/entries"
+      "path": "/v1/balances/accounts/entries",
+      "body": {
+        "type": "STRING",
+        "string": "\"balance\":\"available\",\"operation\":\"DEBIT\"",
+        "subString": true
+      }
     },
     "httpResponse": {
       "statusCode": 200,

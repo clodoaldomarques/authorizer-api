@@ -75,6 +75,7 @@ func doAuthorizeRequest(t *testing.T, s *Server, body []byte, headers map[string
 
 func TestAuthorize_Approved(t *testing.T) {
 	uc := &fakeAuthorize{result: ports.AuthorizeResult{
+		ResponseMTI:             "0110",
 		AuthorizationIDResponse: "ABC123",
 		ResponseCode:            "00",
 	}}
@@ -87,7 +88,8 @@ func TestAuthorize_Approved(t *testing.T) {
 
 	require.Equal(t, http.StatusCreated, rec.Code)
 	assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
-	assert.JSONEq(t, `{"authorization_id_response":"ABC123","response_code":"00"}`, rec.Body.String())
+	assert.JSONEq(t, `{"mti":"0110","authorization_id_response":"ABC123","response_code":"00"}`, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), `"authorization_id"`)
 
 	require.Equal(t, 1, uc.calls)
 	assert.Equal(t, "cid-123", uc.input.XCID)
@@ -118,7 +120,7 @@ func TestAuthorize_Approved(t *testing.T) {
 func TestAuthorize_BusinessRefusalsOmitAuthorizationID(t *testing.T) {
 	for _, code := range []string{"55", "05", "51", "94"} {
 		t.Run(code, func(t *testing.T) {
-			uc := &fakeAuthorize{result: ports.AuthorizeResult{ResponseCode: code}}
+			uc := &fakeAuthorize{result: ports.AuthorizeResult{ResponseMTI: "0110", ResponseCode: code}}
 			s := New(&fakeHealth{}, uc)
 			body, err := json.Marshal(validRequestBody())
 			require.NoError(t, err)
@@ -128,10 +130,26 @@ func TestAuthorize_BusinessRefusalsOmitAuthorizationID(t *testing.T) {
 			require.Equal(t, http.StatusCreated, rec.Code)
 			var resp map[string]any
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-			assert.Equal(t, map[string]any{"response_code": code}, resp)
+			assert.Equal(t, map[string]any{"mti": "0110", "response_code": code}, resp)
 			assert.NotContains(t, rec.Body.String(), "authorization_id_response")
 		})
 	}
+}
+
+func TestAuthorize_ResponseMTI0410(t *testing.T) {
+	uc := &fakeAuthorize{result: ports.AuthorizeResult{
+		ResponseMTI:             "0410",
+		AuthorizationIDResponse: "ABC123",
+		ResponseCode:            "00",
+	}}
+	s := New(&fakeHealth{}, uc)
+	body, err := json.Marshal(validRequestBody())
+	require.NoError(t, err)
+
+	rec := doAuthorizeRequest(t, s, body, nil)
+
+	require.Equal(t, http.StatusCreated, rec.Code)
+	assert.JSONEq(t, `{"mti":"0410","authorization_id_response":"ABC123","response_code":"00"}`, rec.Body.String())
 }
 
 func TestAuthorize_InvalidPayload(t *testing.T) {
@@ -176,6 +194,19 @@ func TestAuthorize_ValidationError(t *testing.T) {
 	assert.JSONEq(t, `{"error":"validation failed: pan"}`, rec.Body.String())
 }
 
+func TestAuthorize_ValidationErrorMTI(t *testing.T) {
+	uc := &fakeAuthorize{err: &domain.ValidationError{Field: "mti"}}
+	s := New(&fakeHealth{}, uc)
+	body, err := json.Marshal(validRequestBody())
+	require.NoError(t, err)
+
+	rec := doAuthorizeRequest(t, s, body, nil)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.JSONEq(t, `{"error":"validation failed: mti"}`, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), `"mti"`)
+}
+
 func TestAuthorize_DependencyErrors(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -202,6 +233,7 @@ func TestAuthorize_DependencyErrors(t *testing.T) {
 
 			require.Equal(t, tt.wantStatus, rec.Code)
 			assert.JSONEq(t, tt.wantBody, rec.Body.String())
+			assert.NotContains(t, rec.Body.String(), `"mti"`)
 			assert.NotContains(t, rec.Body.String(), "secret internal detail")
 			assert.NotContains(t, rec.Body.String(), "4111111111111111")
 			assert.NotContains(t, rec.Body.String(), "ABCDEF0123456789")

@@ -25,9 +25,10 @@ CREATE TABLE IF NOT EXISTS authorizations (
   currency_code CHAR(3) NOT NULL,
   pin_data VARCHAR(255) NOT NULL,
   icc_emv_system_related_data TEXT NOT NULL,
+  authorization_id CHAR(36) NOT NULL,
   authorization_id_response CHAR(6) NOT NULL,
   response_code CHAR(2) NOT NULL,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (id),
-  UNIQUE KEY uq_authorizations_duplicate (rrn, stan, terminal_id, merchant_id, mti)
+  UNIQUE KEY uq_authorizations_authorization_id (authorization_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

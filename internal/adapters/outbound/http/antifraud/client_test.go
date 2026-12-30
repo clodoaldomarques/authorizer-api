@@ -109,6 +109,26 @@ func TestEvaluateFraud(t *testing.T) {
 	}
 }
 
+func TestEvaluateFraud_PropagatesMTI0400(t *testing.T) {
+	var got fraudBody
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"approved":true}`))
+	}))
+	defer srv.Close()
+
+	auth := sampleAuth()
+	auth.MTI = "0400"
+	client := New(srv.URL, time.Second)
+
+	approved, err := client.EvaluateFraud(context.Background(), auth, sampleMeta)
+
+	require.NoError(t, err)
+	assert.True(t, approved)
+	assert.Equal(t, "0400", got.MTI)
+}
+
 func TestEvaluateFraud_Errors(t *testing.T) {
 	tests := []struct {
 		name       string

@@ -14,8 +14,10 @@ type AuthorizeInput struct {
 }
 
 // AuthorizeResult is the business outcome returned to the HTTP handler.
-// AuthorizationIDResponse is empty for business refusals.
+// ResponseMTI is the derived response MTI for business outcomes (approval and
+// refusals); AuthorizationIDResponse is empty for business refusals.
 type AuthorizeResult struct {
+	ResponseMTI             string
 	AuthorizationIDResponse string
 	ResponseCode            string
 }

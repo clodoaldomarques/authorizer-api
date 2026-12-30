@@ -36,18 +36,16 @@ type CardAccountLookup interface {
 }
 
 // BalanceBlockRequest carries the data needed to block the transaction amount
-// in balances-api, or to reverse a previous block when Reversal is true.
+// in balances-api.
 type BalanceBlockRequest struct {
 	CorrelationID  string
 	ProcessingCode string
 	AccountID      string
 	OrgID          string
 	Amount         string
-	Reversal       bool
 }
 
-// BalanceBlocker applies the available -> blocked transfer (or its reversal)
-// in balances-api.
+// BalanceBlocker applies the available -> blocked transfer in balances-api.
 type BalanceBlocker interface {
 	Block(ctx context.Context, req BalanceBlockRequest, meta RequestMetadata) error
 }
@@ -61,7 +59,7 @@ type Transaction interface {
 // AuthorizationRepository provides duplicate detection and transactional
 // persistence of approved authorizations.
 type AuthorizationRepository interface {
-	ExistsByDuplicateKey(ctx context.Context, key domain.DuplicateKey) (bool, error)
+	ExistsByAuthorizationID(ctx context.Context, authorizationID string) (bool, error)
 	RunInTransaction(ctx context.Context, fn func(tx Transaction) error) error
 }
 

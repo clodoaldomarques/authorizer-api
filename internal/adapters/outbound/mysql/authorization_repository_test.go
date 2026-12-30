@@ -195,36 +195,33 @@ func sampleAuthorization() domain.Authorization {
 		CurrencyCode:             "986",
 		PinData:                  "ABCDEF0123456789",
 		ICCEMVSystemRelatedData:  "9F2608A1B2C3D4E5F607",
+		AuthorizationID:          "7f3583d1-5f41-513b-83f6-6d5a2922162c",
 		AuthorizationIDResponse:  "ABC123",
 		ResponseCode:             "00",
 		CreatedAt:                time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC),
 	}
 }
 
-func TestExistsByDuplicateKey(t *testing.T) {
+func TestExistsByAuthorizationID(t *testing.T) {
 	t.Run("not found", func(t *testing.T) {
 		state := &fakeState{exists: false}
 		repo := NewAuthorizationRepository(openFakeDB(t, state))
-		key := domain.DuplicateKey{RRN: "R", STAN: "S", TerminalID: "T", MerchantID: "M", MTI: "0100"}
+		authorizationID := "7f3583d1-5f41-513b-83f6-6d5a2922162c"
 
-		exists, err := repo.ExistsByDuplicateKey(context.Background(), key)
+		exists, err := repo.ExistsByAuthorizationID(context.Background(), authorizationID)
 
 		require.NoError(t, err)
 		assert.False(t, exists)
 		assert.Equal(t, 1, state.queryCalls)
-		require.Len(t, state.lastQueryArgs, 5)
-		assert.Equal(t, "R", state.lastQueryArgs[0].Value)
-		assert.Equal(t, "S", state.lastQueryArgs[1].Value)
-		assert.Equal(t, "T", state.lastQueryArgs[2].Value)
-		assert.Equal(t, "M", state.lastQueryArgs[3].Value)
-		assert.Equal(t, "0100", state.lastQueryArgs[4].Value)
+		require.Len(t, state.lastQueryArgs, 1)
+		assert.Equal(t, authorizationID, state.lastQueryArgs[0].Value)
 	})
 
 	t.Run("found", func(t *testing.T) {
 		state := &fakeState{exists: true}
 		repo := NewAuthorizationRepository(openFakeDB(t, state))
 
-		exists, err := repo.ExistsByDuplicateKey(context.Background(), domain.DuplicateKey{})
+		exists, err := repo.ExistsByAuthorizationID(context.Background(), "7f3583d1-5f41-513b-83f6-6d5a2922162c")
 
 		require.NoError(t, err)
 		assert.True(t, exists)
@@ -234,7 +231,7 @@ func TestExistsByDuplicateKey(t *testing.T) {
 		state := &fakeState{existsErr: errors.New("db down")}
 		repo := NewAuthorizationRepository(openFakeDB(t, state))
 
-		exists, err := repo.ExistsByDuplicateKey(context.Background(), domain.DuplicateKey{})
+		exists, err := repo.ExistsByAuthorizationID(context.Background(), "7f3583d1-5f41-513b-83f6-6d5a2922162c")
 
 		require.Error(t, err)
 		assert.False(t, exists)
@@ -258,7 +255,7 @@ func TestRunInTransactionInsertAndCommit(t *testing.T) {
 	assert.Equal(t, 0, state.rollbackCalls)
 	require.Len(t, state.committed, 1)
 	args := state.committed[0]
-	require.Len(t, args, 23)
+	require.Len(t, args, 24)
 	assert.Equal(t, auth.MTI, args[0])
 	assert.Equal(t, auth.PAN, args[1])
 	assert.Equal(t, auth.ProcessingCode, args[2])
@@ -279,9 +276,10 @@ func TestRunInTransactionInsertAndCommit(t *testing.T) {
 	assert.Equal(t, auth.CurrencyCode, args[17])
 	assert.Equal(t, auth.PinData, args[18])
 	assert.Equal(t, auth.ICCEMVSystemRelatedData, args[19])
-	assert.Equal(t, auth.AuthorizationIDResponse, args[20])
-	assert.Equal(t, auth.ResponseCode, args[21])
-	createdAt, ok := args[22].(time.Time)
+	assert.Equal(t, auth.AuthorizationID, args[20])
+	assert.Equal(t, auth.AuthorizationIDResponse, args[21])
+	assert.Equal(t, auth.ResponseCode, args[22])
+	createdAt, ok := args[23].(time.Time)
 	require.True(t, ok)
 	assert.True(t, createdAt.Equal(auth.CreatedAt))
 	assert.Equal(t, time.UTC, createdAt.Location())

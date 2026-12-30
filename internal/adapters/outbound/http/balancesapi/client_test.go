@@ -71,34 +71,6 @@ func TestBlock(t *testing.T) {
 	}, got)
 }
 
-func TestReverse(t *testing.T) {
-	var got entryBody
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"account_id":"00000000-0000-4000-8000-000000000001","balances":{}}`))
-	}))
-	defer srv.Close()
-
-	client := New(srv.URL, time.Second)
-	req := sampleReq
-	req.Reversal = true
-
-	err := client.Block(context.Background(), req, sampleMeta)
-
-	require.NoError(t, err)
-	assert.Equal(t, entryBody{
-		CorrelationID:  "0f4d2b1a-6c3e-4d5f-8a9b-0c1d2e3f4a5b",
-		ProcessingCode: "003000",
-		AccountID:      "00000000-0000-4000-8000-000000000001",
-		OrgID:          "TN-12345678",
-		Impacts: []impactBody{
-			{Balance: "available", Operation: "CREDIT", Amount: "12.34", Rules: []string{}},
-			{Balance: "blocked", Operation: "DEBIT", Amount: "12.34", Rules: []string{"consider_blocked_balance"}},
-		},
-	}, got)
-}
-
 func TestBlock_InsufficientBalance(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

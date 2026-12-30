@@ -41,6 +41,7 @@ type authorizeRequest struct {
 }
 
 type authorizeResponse struct {
+	MTI                     string `json:"mti"`
 	AuthorizationIDResponse string `json:"authorization_id_response,omitempty"`
 	ResponseCode            string `json:"response_code"`
 }
@@ -94,6 +95,7 @@ func (s *Server) Authorize(c echo.Context) error {
 	}
 
 	return c.JSON(http.StatusCreated, authorizeResponse{
+		MTI:                     result.ResponseMTI,
 		AuthorizationIDResponse: result.AuthorizationIDResponse,
 		ResponseCode:            result.ResponseCode,
 	})

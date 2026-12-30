@@ -67,6 +67,7 @@ func sampleAuthorization() domain.Authorization {
 		CurrencyCode:             "986",
 		PinData:                  "ABCDEF0123456789",
 		ICCEMVSystemRelatedData:  "9F2608A1B2C3D4E5F607",
+		AuthorizationID:          "7f3583d1-5f41-513b-83f6-6d5a2922162c",
 		AuthorizationIDResponse:  "ABC123",
 		ResponseCode:             "00",
 		CreatedAt:                time.Date(2026, 12, 27, 12, 0, 0, 123000000, time.UTC),
@@ -126,12 +127,13 @@ func TestPublisherPublish(t *testing.T) {
 	assert.Equal(t, "986", envelope.EventData["currency_code"])
 	assert.Equal(t, "ABCDEF0123456789", envelope.EventData["pin_data"])
 	assert.Equal(t, "9F2608A1B2C3D4E5F607", envelope.EventData["icc_emv_system_related_data"])
+	assert.Equal(t, "7f3583d1-5f41-513b-83f6-6d5a2922162c", envelope.EventData["authorization_id"])
 	assert.Equal(t, "ABC123", envelope.EventData["authorization_id_response"])
 	assert.Equal(t, "00", envelope.EventData["response_code"])
 	assert.Equal(t, "2026-12-27T12:00:00Z", envelope.EventData["created_at"])
 	assert.Equal(t, "cid-123", envelope.EventData["x_cid"])
 	assert.Equal(t, "TN-12345678", envelope.EventData["x_tenant"])
-	assert.Len(t, envelope.EventData, 25)
+	assert.Len(t, envelope.EventData, 26)
 }
 
 func TestPublisherPublishError(t *testing.T) {

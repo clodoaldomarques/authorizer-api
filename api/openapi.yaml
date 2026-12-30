@@ -6,15 +6,20 @@ info:
   description: >-
     Contrato HTTP do authorizer-api derivado da spec
     001-autorizacao-de-transacao. O endpoint POST /v1/authorizations valida os
-    20 campos da requisição (incluindo mti), consulta duplicidade por mti + rrn
-    + stan + terminal_id + merchant_id e trata o MTI: 0100 (incluindo merchant
-    return com processing_code 200000) executa PIN, antifraude, card-api e
-    balances-api em sequência; 0400 (reversão) localiza a autorização original
-    0100, não chama PIN nem antifraude e estorna available CREDIT / blocked
-    DEBIT no balances-api. Nos dois casos há persistência transacional e
-    publicação do evento authorization.approved no SNS. Erros seguem o envelope
-    {error}. Campos sensíveis (PAN, PIN block, Track 2 e ICC/EMV) não são
-    expostos em logs nem em respostas de erro.
+    20 campos da requisição (incluindo mti no formato ^0[0-9]{3}$), calcula o
+    authorization_id UUIDv5 determinístico a partir dos 9 campos canônicos
+    (mti, processing_code, transaction_amount, transmission_date_time, stan,
+    card_sequence_number, terminal_id, merchant_id, rrn), consulta duplicidade
+    por authorization_id e executa o fluxo padrão único para todo MTI aceito
+    (incluindo 0400 e o merchant return 0100 com processing_code 200000): PIN,
+    antifraude, card-api e balances-api (bloqueio available DEBIT / blocked
+    CREDIT) em sequência, sem tratamento diferenciado por valor de MTI. Há
+    persistência transacional e publicação do evento authorization.approved no
+    SNS (event_data com authorization_id e mti do request). Toda resposta 201
+    inclui o mti de resposta derivado na posição de função (ex.: 0100 -> 0110,
+    0400 -> 0410); o authorization_id UUIDv5 não aparece no JSON de resposta.
+    Erros seguem o envelope {error} sem mti. Campos sensíveis (PAN, PIN block,
+    Track 2 e ICC/EMV) não são expostos em logs nem em respostas de erro.
   contact:
     name: Clodoaldo Marques
     url: https://github.com/clodoaldomarques/authorizer-api
@@ -64,19 +69,23 @@ paths:
       operationId: authorizeTransaction
       summary: Autoriza uma transação
       description: >-
-        Valida os 20 campos obrigatórios (incluindo mti com 4 dígitos),
-        verifica duplicidade por (rrn, stan, terminal_id, merchant_id, mti),
+        Valida os 20 campos obrigatórios (incluindo mti no formato
+        ^0[0-9]{3}$), calcula o authorization_id UUIDv5 determinístico
+        (namespace fixo fb28686a-3a0a-54e7-99e6-4ae20c3bce32 + JSON compacto
+        dos 9 campos canônicos), verifica duplicidade por authorization_id,
         autentica o PIN, avalia antifraude, consulta o account_id no card-api,
-        bloqueia o valor no balances-api, persiste a autorização aprovada em
-        transação, publica o evento authorization.approved no SNS e faz commit
-        somente após o SNS. Para mti=0400 (reversão), exige a autorização
-        original (mti=0100 com o mesmo rrn, stan, terminal_id e merchant_id;
-        ausente → 201/05), não chama PIN nem antifraude e estorna no
-        balances-api com available CREDIT e blocked DEBIT. O merchant return
-        mti=0100 com processing_code=200000 segue o fluxo normal de autorização.
-        O deadline total é fixo em 2 segundos. Aprovações e recusas de negócio
-        respondem 201; na aprovação o authorization_id_response é retornado,
-        nas recusas apenas response_code.
+        bloqueia o valor no balances-api (available DEBIT com
+        consider_available_balance e blocked CREDIT), persiste a autorização
+        aprovada em transação, publica o evento authorization.approved no SNS
+        com authorization_id e mti do request em event_data e faz commit
+        somente após o SNS. Todo MTI aceito, incluindo 0400 e o merchant return
+        mti=0100 com processing_code=200000, segue esse fluxo padrão único e
+        independente. O
+        deadline total é fixo em 2 segundos. Aprovações e recusas de negócio
+        respondem 201 com mti de resposta derivado (ex.: 0100 -> 0110, 0400 ->
+        0410); na aprovação o authorization_id_response é retornado, nas
+        recusas apenas mti e response_code. Duplicidade responde 201/94 sem
+        authorization_id_response e sem efeitos.
       parameters:
         - $ref: '#/components/parameters/XTenant'
         - $ref: '#/components/parameters/XCID'
@@ -110,43 +119,51 @@ paths:
       responses:
         '201':
           description: >-
-            Aprovada, incluindo reversão aceita (com authorization_id_response
-            e response_code 00), ou recusa de negócio (apenas response_code 55,
-            05, 51 ou 94; 05 também quando a autorização original da reversão
-            não existe).
+            Aprovada (com mti de resposta, authorization_id_response e
+            response_code 00) ou recusa de negócio (com mti de resposta e
+            apenas response_code 55, 05, 51 ou 94, sem
+            authorization_id_response).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorizationResponse'
               examples:
                 approved:
-                  summary: Autorização aprovada
+                  summary: Autorização aprovada (mti de requisição 0100)
                   value:
+                    mti: '0110'
+                    authorization_id_response: ABC123
+                    response_code: '00'
+                approvedWith0400:
+                  summary: MTI 0400 no fluxo padrão de autorização (mti de resposta 0410)
+                  value:
+                    mti: '0410'
                     authorization_id_response: ABC123
                     response_code: '00'
                 invalidPin:
                   summary: PIN inválido
                   value:
+                    mti: '0110'
                     response_code: '55'
                 fraudDenied:
                   summary: Recusa antifraude
                   value:
+                    mti: '0110'
                     response_code: '05'
                 cardNotFound:
                   summary: Cartão não encontrado
                   value:
-                    response_code: '05'
-                originalNotFound:
-                  summary: Autorização original não encontrada (reversão 0400)
-                  value:
+                    mti: '0110'
                     response_code: '05'
                 insufficientBalance:
                   summary: Saldo insuficiente
                   value:
+                    mti: '0110'
                     response_code: '51'
                 duplicate:
-                  summary: Autorização duplicada
+                  summary: Autorização duplicada (authorization_id UUIDv5 já existente)
                   value:
+                    mti: '0110'
                     response_code: '94'
         '400':
           description: JSON inválido ou campo obrigatório ausente/inválido
@@ -163,6 +180,10 @@ paths:
                   summary: Campo ausente ou fora das regras
                   value:
                     error: 'validation failed: pan'
+                validationFailedMTI:
+                  summary: MTI fora de ^0[0-9]{3}$
+                  value:
+                    error: 'validation failed: mti'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':
@@ -247,6 +268,13 @@ components:
   schemas:
     AuthorizationRequest:
       type: object
+      description: >-
+        Os 20 campos de entrada. O authorization_id UUIDv5 técnico é calculado
+        no domínio com namespace fixo fb28686a-3a0a-54e7-99e6-4ae20c3bce32 e
+        JSON compacto dos 9 campos canônicos (mti, processing_code,
+        transaction_amount em centavos, transmission_date_time, stan,
+        card_sequence_number, terminal_id, merchant_id e rrn); ele é persistido
+        e publicado no evento, mas não aparece na resposta HTTP.
       additionalProperties: false
       required:
         - mti
@@ -272,11 +300,13 @@ components:
       properties:
         mti:
           type: string
-          pattern: '^[0-9]{4}$'
+          pattern: '^0[0-9]{3}$'
           description: >-
-            Message Type Indicator com 4 dígitos. 0400 identifica reversão do
-            bloqueio; 0100 com processing_code 200000 identifica merchant
-            return (mesmo fluxo da autorização).
+            Message Type Indicator com 4 dígitos começando por 0. Todo MTI
+            aceito segue o fluxo padrão de autorização (incluindo 0400 e 0100
+            com processing_code 200000); o mti de resposta é derivado na
+            posição de função (ex.: 0100 -> 0110, 0400 -> 0410) e o mti do
+            request é mantido no evento e persistido.
           example: '0100'
         pan:
           type: string
@@ -355,12 +385,24 @@ components:
     AuthorizationResponse:
       type: object
       required:
+        - mti
         - response_code
       properties:
+        mti:
+          type: string
+          pattern: '^[01][0-9]{3}$'
+          description: >-
+            MTI de resposta derivado do request pela posição de função
+            (ex.: 0100 -> 0110, 0200 -> 0210, 0400 -> 0410). Presente em todas
+            as respostas HTTP 201; ausente nos corpos de erro.
+          example: '0110'
         authorization_id_response:
           type: string
           pattern: '^[A-Z0-9]{6}$'
-          description: Presente apenas na aprovação ou reversão aceita (response_code 00).
+          description: >-
+            Presente apenas na aprovação (response_code 00), omitido nas
+            recusas de negócio. O authorization_id UUIDv5 técnico não aparece
+            na resposta HTTP.
         response_code:
           type: string
           enum:

@@ -71,6 +71,7 @@ type eventData struct {
 	CurrencyCode             string `json:"currency_code"`
 	PinData                  string `json:"pin_data"`
 	ICCEMVSystemRelatedData  string `json:"icc_emv_system_related_data"`
+	AuthorizationID          string `json:"authorization_id"`
 	AuthorizationIDResponse  string `json:"authorization_id_response"`
 	ResponseCode             string `json:"response_code"`
 	CreatedAt                string `json:"created_at"`
@@ -103,6 +104,7 @@ func (p *Publisher) Publish(ctx context.Context, auth domain.Authorization, meta
 			CurrencyCode:             auth.CurrencyCode,
 			PinData:                  auth.PinData,
 			ICCEMVSystemRelatedData:  auth.ICCEMVSystemRelatedData,
+			AuthorizationID:          auth.AuthorizationID,
 			AuthorizationIDResponse:  auth.AuthorizationIDResponse,
 			ResponseCode:             auth.ResponseCode,
 			CreatedAt:                auth.CreatedAt.UTC().Format(time.RFC3339),

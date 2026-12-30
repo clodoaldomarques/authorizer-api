@@ -61,22 +61,6 @@ func (c *Client) Block(ctx context.Context, req ports.BalanceBlockRequest, meta 
 			Rules:     []string{},
 		},
 	}
-	if req.Reversal {
-		impacts = []impact{
-			{
-				Balance:   "available",
-				Operation: "CREDIT",
-				Amount:    req.Amount,
-				Rules:     []string{},
-			},
-			{
-				Balance:   "blocked",
-				Operation: "DEBIT",
-				Amount:    req.Amount,
-				Rules:     []string{"consider_blocked_balance"},
-			},
-		}
-	}
 	status, raw, err := c.http.PostJSON(ctx, path, meta.CID, meta.Tenant, entryRequest{
 		CorrelationID:  req.CorrelationID,
 		ProcessingCode: req.ProcessingCode,

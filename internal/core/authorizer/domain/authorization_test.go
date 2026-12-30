@@ -48,6 +48,7 @@ func TestAuthorizationInputValidate(t *testing.T) {
 		{"mti short", func(in *AuthorizationInput) { in.MTI = "010" }, "mti"},
 		{"mti long", func(in *AuthorizationInput) { in.MTI = "01000" }, "mti"},
 		{"mti non digit", func(in *AuthorizationInput) { in.MTI = "01A0" }, "mti"},
+		{"mti must start with zero", func(in *AuthorizationInput) { in.MTI = "1100" }, "mti"},
 		{"pan empty", func(in *AuthorizationInput) { in.PAN = "" }, "pan"},
 		{"pan too long", func(in *AuthorizationInput) { in.PAN = strings.Repeat("1", 256) }, "pan"},
 		{"processing_code short", func(in *AuthorizationInput) { in.ProcessingCode = "00300" }, "processing_code"},
@@ -116,36 +117,63 @@ func TestAuthorizationInputValidate(t *testing.T) {
 	}
 }
 
-func TestAuthorizationDuplicateKey(t *testing.T) {
-	auth := validInput().ToAuthorization()
-
-	assert.Equal(t, DuplicateKey{
-		RRN:        "123456789012",
-		STAN:       "000123",
-		TerminalID: "TERM0001",
-		MerchantID: "MERCHANT0000001",
-		MTI:        "0100",
-	}, auth.DuplicateKey())
-	assert.Equal(t, DuplicateKey{
-		RRN:        "123456789012",
-		STAN:       "000123",
-		TerminalID: "TERM0001",
-		MerchantID: "MERCHANT0000001",
-		MTI:        MTIAuthorization,
-	}, auth.OriginalKey())
-	assert.False(t, auth.IsReversal())
-
-	reversal := auth
-	reversal.MTI = MTIReversal
-	assert.Equal(t, MTIReversal, reversal.DuplicateKey().MTI)
-	assert.Equal(t, MTIAuthorization, reversal.OriginalKey().MTI)
-	assert.True(t, reversal.IsReversal())
+func TestAuthorizationInputValidateMTIAccepted(t *testing.T) {
+	for _, mti := range []string{"0100", "0200", "0400"} {
+		in := validInput()
+		in.MTI = mti
+		require.NoError(t, in.Validate(), "mti %s should be accepted", mti)
+	}
 }
 
-func TestGenerateAuthorizationID(t *testing.T) {
+func TestComputeAuthorizationID(t *testing.T) {
+	auth := validInput().ToAuthorization()
+
+	assert.Equal(t, "7f3583d1-5f41-513b-83f6-6d5a2922162c", auth.ComputeAuthorizationID())
+
+	again := validInput().ToAuthorization()
+	assert.Equal(t, auth.ComputeAuthorizationID(), again.ComputeAuthorizationID())
+
+	outsideCanonical := validInput().ToAuthorization()
+	outsideCanonical.PAN = "5555555555554444"
+	outsideCanonical.PinData = "OTHERPIN"
+	outsideCanonical.ICCEMVSystemRelatedData = "OTHEREMV"
+	assert.Equal(t, auth.ComputeAuthorizationID(), outsideCanonical.ComputeAuthorizationID())
+
+	changes := []struct {
+		name   string
+		mutate func(*Authorization)
+	}{
+		{"mti", func(a *Authorization) { a.MTI = "0200" }},
+		{"processing_code", func(a *Authorization) { a.ProcessingCode = "003001" }},
+		{"transaction_amount", func(a *Authorization) { a.TransactionAmount = 1235 }},
+		{"transmission_date_time", func(a *Authorization) { a.TransmissionDateTime = "1227120001" }},
+		{"stan", func(a *Authorization) { a.STAN = "000124" }},
+		{"card_sequence_number", func(a *Authorization) { a.CardSequenceNumber = "002" }},
+		{"terminal_id", func(a *Authorization) { a.TerminalID = "TERM0002" }},
+		{"merchant_id", func(a *Authorization) { a.MerchantID = "MERCHANT0000002" }},
+		{"rrn", func(a *Authorization) { a.RRN = "123456789013" }},
+	}
+	for _, tt := range changes {
+		t.Run(tt.name, func(t *testing.T) {
+			changed := auth
+			tt.mutate(&changed)
+			assert.NotEqual(t, auth.ComputeAuthorizationID(), changed.ComputeAuthorizationID())
+		})
+	}
+}
+
+func TestResponseMTI(t *testing.T) {
+	assert.Equal(t, "0110", ResponseMTI("0100"))
+	assert.Equal(t, "0210", ResponseMTI("0200"))
+	assert.Equal(t, "0410", ResponseMTI("0400"))
+	assert.Equal(t, "", ResponseMTI("1100"))
+	assert.Equal(t, "", ResponseMTI(""))
+}
+
+func TestGenerateAuthorizationIDResponse(t *testing.T) {
 	pattern := regexp.MustCompile(`^[A-Z0-9]{6}$`)
 	for i := 0; i < 100; i++ {
-		id, err := GenerateAuthorizationID()
+		id, err := GenerateAuthorizationIDResponse()
 
 		require.NoError(t, err)
 		assert.True(t, pattern.MatchString(id), "unexpected id %q", id)
