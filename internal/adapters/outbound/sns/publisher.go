@@ -8,6 +8,7 @@ import (
 
 	awsSNS "github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/clodoaldomarques/authorizer-api/config"
+	"github.com/clodoaldomarques/authorizer-api/internal/adapters/pismowire"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/ports"
 	coreSNS "github.com/clodoaldomarques/core-sdk/pkg/aws/sns"
@@ -52,27 +53,28 @@ func newPublisher(client SNSAPI, topicARN string) *Publisher {
 }
 
 type eventData struct {
-	ID                 string             `json:"id"`
-	Entity             string             `json:"entity"`
-	Fields             domain.PismoFields `json:"fields"`
-	CardMetadata       json.RawMessage    `json:"card_metadata,omitempty"`
-	IsApproved         bool               `json:"is_approved"`
-	ResponseCode       string             `json:"response_code"`
-	MerchantDenialCode string             `json:"merchant_denial_code,omitempty"`
-	CreatedAt          string             `json:"created_at"`
-	XCID               string             `json:"x_cid"`
-	XTenant            string             `json:"x_tenant"`
+	ID                 string           `json:"id"`
+	Entity             string           `json:"entity"`
+	Fields             pismowire.Fields `json:"fields"`
+	CardMetadata       json.RawMessage  `json:"card_metadata,omitempty"`
+	IsApproved         bool             `json:"is_approved"`
+	ResponseCode       string           `json:"response_code"`
+	MerchantDenialCode string           `json:"merchant_denial_code,omitempty"`
+	CreatedAt          string           `json:"created_at"`
+	XCID               string           `json:"x_cid"`
+	XTenant            string           `json:"x_tenant"`
 }
 
 func (p *Publisher) Publish(ctx context.Context, auth domain.Authorization, meta ports.RequestMetadata) error {
+	wire := pismowire.FromDomain(auth)
 	event := coreSNS.Event{
 		EventID:   p.newID(),
 		EventType: eventTypeApproved,
 		EventData: eventData{
-			ID:                 auth.Request.ID,
-			Entity:             auth.Request.Entity,
-			Fields:             auth.Request.Fields,
-			CardMetadata:       auth.Request.CardMetadata,
+			ID:                 wire.ID,
+			Entity:             wire.Entity,
+			Fields:             wire.Fields,
+			CardMetadata:       wire.CardMetadata,
 			IsApproved:         auth.Decision.IsApproved,
 			ResponseCode:       auth.Decision.ResponseCode,
 			MerchantDenialCode: auth.Decision.MerchantDenialCode,

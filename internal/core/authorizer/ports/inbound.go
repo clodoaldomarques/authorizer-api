@@ -6,11 +6,11 @@ import (
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
 )
 
-// AuthorizeInput is the Pismo envelope plus the propagation headers.
+// AuthorizeInput is the canonical authorization plus the propagation headers.
 type AuthorizeInput struct {
-	Request domain.PismoRequest
-	XCID    string
-	XTenant string
+	Authorization domain.Authorization
+	XCID          string
+	XTenant       string
 }
 
 // AuthorizeResult is the essential business outcome returned to the HTTP

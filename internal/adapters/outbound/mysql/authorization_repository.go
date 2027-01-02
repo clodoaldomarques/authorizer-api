@@ -1,14 +1,15 @@
 package mysql
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/ports"
 	mysqlDriver "github.com/go-sql-driver/mysql"
+	"github.com/shopspring/decimal"
 )
 
 const (
@@ -102,89 +103,80 @@ type transaction struct {
 var _ ports.Transaction = (*transaction)(nil)
 
 func (t *transaction) Insert(ctx context.Context, auth domain.Authorization) error {
-	req := auth.Request
-	f := req.Fields
-	blocks := req.CardMetadataBlocks()
-
-	timestamp, err := f.TransactionTimestampTime()
-	if err != nil {
-		return err
-	}
-
-	_, err = t.tx.ExecContext(
+	_, err := t.tx.ExecContext(
 		ctx,
 		insertAuthorizationQuery,
-		req.ID,
-		req.Entity,
-		f.MTI,
-		nullableInt64(f.CardID),
-		nullableInt64(f.AccountID),
-		nullableDecimal(f.AmountTransaction),
-		nullableDecimal(f.AmountLocal),
-		nullableDecimal(f.AmountSettlement),
-		timestamp,
-		f.ProcessingCode,
-		f.Currency,
-		nullableString(f.PaymentCardBrand),
-		nullableString(f.MerchantIDCode),
-		nullableString(f.MerchantName),
-		nullableString(f.MerchantCity),
-		nullableString(f.MerchantStateOrCountryCode),
-		nullableString(f.MerchantTerminalID),
-		nullableString(f.ATChip),
-		nullableString(f.ATDatabase),
-		nullableString(f.CVVData),
-		nullableString(f.EntryMode),
-		nullableString(f.MCC),
-		nullableString(f.CardType),
-		nullableString(f.CountryCode),
-		nullableBool(f.ChipValidation),
-		nullableString(f.PostalCode),
-		nullableString(f.ChipCryptogramInformationData),
-		nullableString(f.ChipTransactionDate),
-		nullableString(f.ChipTransactionType),
-		nullableString(f.ChipAmountAuthorized),
-		nullableString(f.ChipTransactionCurrencyCode),
-		nullableString(f.ChipApplicationInterchangeProfile),
-		nullableString(f.ChipTerminalCountryCode),
-		nullableString(f.ChipCardholderVerificationMethod),
-		nullableString(f.ChipTerminalCapabilities),
-		nullableString(f.ChipAmountOther),
-		nullableString(f.ChipApplicationTransactionCounter),
-		nullableFlexibleString(f.CardholderPostalCode),
-		nullableString(f.TransactionType),
-		nullableString(f.NSU),
-		nullableString(f.RetrievalReferenceNumber),
-		f.AuthorizationCode,
-		nullableString(f.IncomingAuthorizationCode),
-		f.ResponseCode,
-		nullableString(f.TerminalCapability),
-		nullableString(f.TVR),
-		nullableString(f.CVR),
-		nullableInt64(f.NumberOfInstallments),
-		nullableFlexibleDecimal(f.NetworkScore),
-		nullableString(f.POSPostalCode),
-		nullableString(f.AcquirerCode),
-		nullableString(f.DenialCode),
-		nullableString(f.FinancialNetworkCode),
-		nullableString(f.BanknetReferenceNumber),
-		jsonValue(f.OriginalNetworkData),
-		nullableBool(f.CVVPresence),
-		nullableBool(f.PasswordPresent),
-		nullableString(f.AccountType),
-		nullableJSON(f.ValidationResults),
-		nullableInt64(f.ProgramID),
-		nullableInt64(f.TokenID),
-		nullableString(f.WalletID),
-		nullableFlexibleString(f.CardholderStreetNumber),
-		f.CardholderStreetAddress,
-		nullableBool(f.MatchAddress),
-		nullableBool(f.MatchPostalCode),
-		nullableBool(f.NoAddressData),
-		nullableJSON(req.CardMetadata),
-		nullableJSON(blocks.AccountOwnerData),
-		nullableJSON(blocks.AdditionalServiceResultData),
-		nullableJSON(blocks.AdditionalServiceRequestData),
+		auth.ID,
+		auth.Entity,
+		auth.MTI,
+		nullableInt64(auth.CardID),
+		nullableInt64(auth.AccountID),
+		nullableDecimal(auth.Amount),
+		nullableDecimal(auth.AmountLocal),
+		nullableDecimal(auth.AmountSettlement),
+		auth.Timestamp,
+		auth.ProcessingCode,
+		auth.Currency,
+		nullableString(auth.PaymentCardBrand),
+		nullableString(auth.MerchantIDCode),
+		nullableString(auth.MerchantName),
+		nullableString(auth.MerchantCity),
+		nullableString(auth.MerchantStateOrCountryCode),
+		nullableString(auth.MerchantTerminalID),
+		nullableString(auth.ATChip),
+		nullableString(auth.ATDatabase),
+		nullableString(auth.CVVData),
+		nullableString(auth.EntryMode),
+		nullableString(auth.MCC),
+		nullableString(auth.CardType),
+		nullableString(auth.CountryCode),
+		nullableBool(auth.ChipValidation),
+		nullableString(auth.PostalCode),
+		nullableString(auth.ChipCryptogramInformationData),
+		nullableString(auth.ChipDate),
+		nullableString(auth.ChipType),
+		nullableString(auth.ChipAmountAuthorized),
+		nullableString(auth.ChipCurrencyCode),
+		nullableString(auth.ChipApplicationInterchangeProfile),
+		nullableString(auth.ChipTerminalCountryCode),
+		nullableString(auth.ChipCardholderVerificationMethod),
+		nullableString(auth.ChipTerminalCapabilities),
+		nullableString(auth.ChipAmountOther),
+		nullableString(auth.ChipApplicationCounter),
+		nullableScalar(auth.CardholderPostalCode),
+		nullableString(auth.Type),
+		nullableString(auth.NSU),
+		nullableString(auth.RetrievalReferenceNumber),
+		auth.AuthorizationCode,
+		nullableString(auth.IncomingAuthorizationCode),
+		auth.ResponseCode,
+		nullableString(auth.TerminalCapability),
+		nullableString(auth.TVR),
+		nullableString(auth.CVR),
+		nullableInt64(auth.NumberOfInstallments),
+		nullableScalar(auth.NetworkScore),
+		nullableString(auth.POSPostalCode),
+		nullableString(auth.AcquirerCode),
+		nullableString(auth.DenialCode),
+		nullableString(auth.FinancialNetworkCode),
+		nullableString(auth.BanknetReferenceNumber),
+		jsonObjectOrDefault(auth.OriginalNetworkData),
+		nullableBool(auth.CVVPresence),
+		nullableBool(auth.PasswordPresent),
+		nullableString(auth.AccountType),
+		nullableJSONValue(auth.ValidationResults),
+		nullableInt64(auth.ProgramID),
+		nullableInt64(auth.TokenID),
+		nullableString(auth.WalletID),
+		nullableScalar(auth.CardholderStreetNumber),
+		auth.CardholderStreetAddress,
+		nullableBool(auth.MatchAddress),
+		nullableBool(auth.MatchPostalCode),
+		nullableBool(auth.NoAddressData),
+		nullableJSONValue(auth.CardMetadata),
+		cardMetadataBlock(auth.CardMetadata, "account_owner_data"),
+		cardMetadataBlock(auth.CardMetadata, "additional_service_result_data"),
+		cardMetadataBlock(auth.CardMetadata, "additional_service_request_data"),
 		auth.Decision.IsApproved,
 		auth.Decision.ResponseCode,
 		nullableDecisionCode(auth.Decision.MerchantDenialCode),
@@ -221,22 +213,15 @@ func nullableBool(value *bool) any {
 	return *value
 }
 
-func nullableDecimal(value *domain.Decimal) any {
+func nullableDecimal(value *decimal.Decimal) any {
 	if value == nil {
 		return nil
 	}
-	return value.Decimal.StringFixed(2)
+	return value.StringFixed(2)
 }
 
-func nullableFlexibleDecimal(value *domain.FlexibleDecimal) any {
+func nullableScalar(value *domain.Scalar) any {
 	if value == nil {
-		return nil
-	}
-	return value.Decimal.String()
-}
-
-func nullableFlexibleString(value *domain.FlexibleString) any {
-	if value == nil || !value.IsSet() {
 		return nil
 	}
 	return value.String()
@@ -249,18 +234,49 @@ func nullableDecisionCode(value string) any {
 	return value
 }
 
-func nullableJSON(raw []byte) any {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+func nullableJSONValue(value any) any {
+	if value == nil {
 		return nil
 	}
-	return string(trimmed)
+	switch typed := value.(type) {
+	case []map[string]any:
+		if typed == nil {
+			return nil
+		}
+	case map[string]any:
+		if typed == nil {
+			return nil
+		}
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil
+	}
+	return string(raw)
 }
 
-func jsonValue(raw []byte) any {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+func jsonObjectOrDefault(value map[string]any) any {
+	if value == nil {
 		return "{}"
 	}
-	return string(trimmed)
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
+func cardMetadataBlock(meta map[string]any, key string) any {
+	if meta == nil {
+		return nil
+	}
+	value, ok := meta[key]
+	if !ok || value == nil {
+		return nil
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil
+	}
+	return string(raw)
 }

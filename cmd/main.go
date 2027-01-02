@@ -16,6 +16,7 @@ import (
 	mysqladapter "github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/mysql"
 	snsadapter "github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/sns"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/application"
+	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/ports"
 	"github.com/clodoaldomarques/core-sdk/pkg/otel"
 	"github.com/clodoaldomarques/core-sdk/pkg/zap/logger"
@@ -33,6 +34,16 @@ func (h healthCheckers) Health(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// noopAuthenticator is the default authenticator. It approves every
+// authorization without performing any external call.
+type noopAuthenticator struct{}
+
+var _ ports.Authenticator = noopAuthenticator{}
+
+func (noopAuthenticator) Authenticate(context.Context, domain.Authorization, ports.RequestMetadata) (bool, error) {
+	return true, nil
 }
 
 func main() {
@@ -53,6 +64,7 @@ func main() {
 
 	useCase := application.NewAuthorizeUseCase(
 		repo,
+		noopAuthenticator{},
 		fraudClient,
 		balancesClient,
 		publisher,

@@ -6,29 +6,33 @@
 
 **Data**: 2026-12-26
 
-**Última revisão**: 2026-12-30
+**Última revisão**: 2027-01-01
 
 **Repo**: `github.com/clodoaldomarques/authorizer-api` (`https://github.com/clodoaldomarques/authorizer-api`)
 
-**Status**: Implementação concluída em 2026-12-30 — webhook Zero Balance Pismo implementado e verificado (`go test ./...`, `go build ./...`, `go vet ./...`, `gofmt -l .`, `make arch-check` e `docker compose config >/dev/null` verdes); plano mantido em `docs/plan/` conforme solicitação do usuário
+**Status**: Planejamento concluído — spec/plan/tasks gerados em 2027-01-01 (revisão de modelo de domínio: entidade única `Authorization` e etapa de autenticação via porta com adapter no-op, mantendo o contrato Pismo Zero Balance). A implementação anterior de 2026-12-30 permanece registrada como histórico.
 
-**Entrada**: História original preservada: `docs/stories/001-autorizacao-de-transacao.md` — "Como bandeira, quero enviar uma requisição completa de autorização de transação em JSON para que o sistema valide os campos, autentique o PIN, avalie o risco antifraude, bloqueie o valor no saldo e registre e responda a autorização." Revisão 2026-12-30 (preservada literalmente): "Poderia analisar a sessão webhook zero balance nessa documentação, e ajustar o sistema com todos os campos de request e response? https://developers.pismo.io/pismo-docs/docs/client-webhooks-for-card-transaction-authorization" — sample básico informado: `{"id":"1111","entity":"transaction","fields":{"mti":"0100","card_id":1234,"account_id":1234,"amount_transaction":10,"amount_local":10,"amount_settlement":10,"processing_code":"00","currency":"986","authorization_code":"ABCD12","response_code":"00","retrieval_reference_number":"5600001085571","nsu":"15469","original_network_data":{}}}`.
+**Entrada**: História original preservada: `docs/stories/001-autorizacao-de-transacao.md` — "Como bandeira, quero enviar uma requisição completa de autorização de transação em JSON para que o sistema valide os campos, autentique o PIN, avalie o risco antifraude, bloqueie o valor no saldo e registre e responda a autorização." Revisão 2026-12-30 (preservada literalmente): "Poderia analisar a sessão webhook zero balance nessa documentação, e ajustar o sistema com todos os campos de request e response? https://developers.pismo.io/pismo-docs/docs/client-webhooks-for-card-transaction-authorization" — sample básico informado: `{"id":"1111","entity":"transaction","fields":{"mti":"0100","card_id":1234,"account_id":1234,"amount_transaction":10,"amount_local":10,"amount_settlement":10,"processing_code":"00","currency":"986","authorization_code":"ABCD12","response_code":"00","retrieval_reference_number":"5600001085571","nsu":"15469","original_network_data":{}}}`. Revisão 2027-01-01 (preservada literalmente): "Analisando os arquivos de authorization.go notei um termo que não está no dominio de Authorizer, que é a Transaction, o sistema vai receber uma requisição de Autorização, vai validar o risco, a authenticação e impactar o limite da conta, após isso salvar e enviar o evento. Eu só consigo enxergar uma entidade."
 
 ## História de Usuário
 
 Como cliente/emissor Zero Balance integrado à Pismo, quero receber o webhook de validação antifraude da autorização com todos os campos do payload Pismo e responder com os campos essenciais de decisão, para que o `authorizer-api` avalie o risco, bloqueie o valor no `balances-api`, persista a decisão e publique eventos apenas das aprovações.
 
+**Revisão 2027-01-01**: Como mantenedor do `authorizer-api`, quero que o domínio tenha uma única entidade `Authorization` (sem o tipo `Transaction` e sem identificadores de domínio com o termo "Transaction") e que o fluxo contemple a etapa de autenticação do portador via porta, com adapter no-op nesta história, para manter o contrato externo Pismo e preparar o fluxo sem acoplar o domínio à processadora.
+
 ## Objetivo e Valor
 
-Substituir o contrato atual de `POST /v1/authorizations` pelo contrato do webhook **Zero balance validations webhook** da Pismo, aceitando o envelope `{id, entity, fields, card_metadata}` com todos os campos de request documentados, mantendo o `balances-api` e o antifraude no fluxo interno (sem autenticação de PIN e sem `card-api`), persistindo todas as decisões de negócio na tabela `authorizations` e publicando no SNS somente as aprovações com todos os dados de request, os três campos essenciais de resposta e os metadados de correlação/tenant.
+Substituir o contrato atual de `POST /v1/authorizations` pelo contrato do webhook **Zero balance validations webhook** da Pismo, aceitando o envelope `{id, entity, fields, card_metadata}` com todos os campos de request documentados, mantendo o `balances-api` e o antifraude no fluxo interno (sem chamada a serviço externo de PIN e sem `card-api`), persistindo todas as decisões de negócio na tabela `authorizations` e publicando no SNS somente as aprovações com todos os dados de request, os três campos essenciais de resposta e os metadados de correlação/tenant.
 
-Resultado esperado: uma requisição Pismo válida é avaliada por antifraude e, se aprovada, tem o valor de liquidação bloqueado no `balances-api`, é persistida e publicada no tópico SNS `authorizer-api-sns-topic`, respondendo HTTP `200` com `{is_approved:true, response_code:"00"}`. Recusas de negócio (`05/03` antifraude, `51/02` saldo e `94/03` duplicidade) respondem HTTP `200` com `is_approved:false` e são persistidas (exceto duplicidade, que não gera novo registro nem evento). Validações inválidas retornam HTTP `400` e falhas técnicas retornam HTTP `5xx`, sem persistência nem evento. Não foi definida métrica quantitativa de sucesso nesta história.
+**Revisão 2027-01-01**: Refatorar internamente o modelo de domínio para uma única entidade `Authorization`, que passa a conter o identificador, os dados da requisição, a decisão (`Decision` como value object) e `CreatedAt`, removendo o tipo `Transaction` e todos os identificadores de domínio que carregam o termo "Transaction". Reintroduzir no fluxo a etapa de autenticação do portador como porta do domínio, com adapter no-op fixo nesta história (o contrato Pismo não traz credencial; sem chamada externa e sem variável de ambiente), posicionada após a checagem de duplicidade e antes do antifraude e do `balances-api`. O comportamento externo Pismo Zero Balance (65 campos, respostas, status, headers, schema, SNS e deadline) e todas as decisões vigentes do 001 são preservados; a recusa de autenticação `55/03` fica definida no domínio/caso de uso/testes para um autenticador futuro, sem alterar OpenAPI/README.
+
+Resultado esperado: uma requisição Pismo válida é processada na ordem duplicidade → autenticação (no-op) → antifraude → `balances-api` → persistência → SNS → resposta. Na aprovação, o valor de liquidação é bloqueado no `balances-api`, a decisão é persistida e publicada no tópico SNS `authorizer-api-sns-topic`, respondendo HTTP `200` com `{is_approved:true, response_code:"00"}`. Recusas de negócio (`05/03` antifraude, `51/02` saldo e `94/03` duplicidade) respondem HTTP `200` com `is_approved:false` e são persistidas (exceto duplicidade, que não gera novo registro nem evento). Validações inválidas retornam HTTP `400` e falhas técnicas retornam HTTP `5xx`, sem persistência nem evento. Não foi definida métrica quantitativa de sucesso nesta história.
 
 ## Contexto Atual
 
 - **Specs relacionadas**: `001-autorizacao-de-transacao` (esta spec, revisada no lugar; não é criada uma nova spec `002`).
-- **Documentos de referência**: `docs/specs/constitution.md`, `docs/specs/platform.md`, `AGENTS.md`, `README.md`, `docs/stories/001-autorizacao-de-transacao.md`, documentação Pismo `https://developers.pismo.io/pismo-docs/docs/client-webhooks-for-card-transaction-authorization` (seção **Zero balance validations webhook**).
-- **Estado atual relevante**: o `POST /v1/authorizations` está implementado na branch `001-autorizacao-de-transacao` com o contrato legado de 20 campos, PIN, antifraude, `card-api`, `balances-api`, `authorization_id` UUIDv5, resposta HTTP `201` com `mti` e `authorization_id_response`, persistência apenas de aprovadas e evento SNS com 26 campos. Esta revisão substitui esse contrato (breaking change): mantém a rota `POST /v1/authorizations`, altera request/response, remove PIN e `card-api`, usa o `id` do envelope Pismo como chave única, persiste todas as decisões de negócio, publica apenas aprovações e atualiza schema, OpenAPI, mocks, documentação, testes e infraestrutura. O `balances-api` atual exige `account_id` UUID; ele precisará ser adaptado em outro repositório para aceitar o `account_id` inteiro da Pismo como string.
+- **Documentos de referência**: `docs/specs/platform.md`, `AGENTS.md`, `README.md`, `docs/specs/001-autorizacao-de-transacao/spec.md`, `plan.md`, `tasks.md`, documentação Pismo `https://developers.pismo.io/pismo-docs/docs/client-webhooks-for-card-transaction-authorization` (seção **Zero balance validations webhook**).
+- **Estado atual relevante**: o `POST /v1/authorizations` já implementa o webhook Pismo Zero Balance, com `internal/core/authorizer/domain` puro contendo `Transaction` e `Authorization`, e a camada anticorrupção `internal/adapters/pismowire` com os DTOs, validação e mapeamento Pismo ↔ domínio. A etapa de autenticação do portador não existe no fluxo atual (restou apenas a autenticação da plataforma via `x-tenant`); `pinauth` e `cardapi` foram removidos. Esta revisão remove `domain.Transaction`, concentra os dados na entidade `Authorization`, elimina identificadores de domínio com "Transaction" (mantendo os nomes wire/SQL no `pismowire`/schema), reintroduz a etapa de autenticação via porta com adapter no-op e preserva integralmente o contrato externo, o schema e o evento SNS. `ports.Transaction` permanece como interface de transação de banco.
 
 ## Escopo
 
@@ -38,17 +42,24 @@ Resultado esperado: uma requisição Pismo válida é avaliada por antifraude e,
 - Validação do envelope e de `fields` seguindo a coluna `Req` da documentação (`Y` obrigatório, `N` opcional, `C` condicional), rejeitando campos desconhecidos e aceitando variações equivalentes entre tabela/descrição/sample nos casos contraditórios.
 - `card_metadata` no nível raiz conforme o sample, aceitando objeto JSON livre e os campos condicionais conhecidos (`account_owner_data`, `additional_service_result_data`, `additional_service_request_data`).
 - Uso do campo `id` da Pismo como `authorization_id` único da autorização; verificação de duplicidade antes das integrações e conflito de insert (MySQL `1062`) resultando em `200` com `is_approved:false`, `response_code:"94"`, `merchant_denial_code:"03"`.
-- Remoção do serviço de autenticação de PIN e do `card-api` do fluxo, do domínio, dos adapters, da configuração e dos mocks.
+- Remoção do serviço externo de autenticação de PIN e do `card-api` do fluxo, do domínio, dos adapters, da configuração e dos mocks; a autenticação do portador passa a ser modelada como porta do domínio com adapter no-op fixo (sem chamada externa e sem credencial no contrato Pismo).
 - Antifraude recebendo todos os dados da request Pismo (envelope completo) e respondendo `{approved: bool}`; `balances-api` recebendo `account_id` stringificado, `processing_code` do payload e bloqueio do valor `amount_settlement` convertido para decimal com 2 casas.
-- Persistência de todas as decisões de negócio (aprovadas e recusas de antifraude/saldo) na tabela `authorizations`, com colunas explícitas para campos escalares e JSON para objetos/listas, incluindo os três campos essenciais de resposta (`is_approved`, `response_code`, `merchant_denial_code`) e `created_at`.
+- Persistência de todas as decisões de negócio (aprovadas, recusas de antifraude/saldo e, quando houver autenticador real, recusa de autenticação) na tabela `authorizations`, com colunas explícitas para campos escalares e JSON para objetos/listas, incluindo os três campos essenciais de resposta (`is_approved`, `response_code`, `merchant_denial_code`) e `created_at`.
 - Publicação no SNS somente das aprovações, com `event_type` `authorization.approved`, `event_data` contendo todos os campos de request Pismo, os três campos essenciais de resposta, `created_at`, `x_cid` e `x_tenant`.
 - Resposta HTTP `200` para aprovação e recusas de negócio com `is_approved`, `response_code` e `merchant_denial_code` (omitido na aprovação); HTTP `400` para validação e `502`/`503`/`504`/`500` para falhas técnicas, mantendo o corpo `{"error":"..."}`.
 - Geração de `x-cid` UUID quando ausente, propagação e devolução em header de resposta; manutenção de `x-tenant`/autenticação da plataforma, deadline total de 2 segundos, timeouts por chamada e logs sem body e sem dados sensíveis.
-- Atualização de `docs/specs/001-autorizacao-de-transacao/{spec.md,plan.md,tasks.md}`, `docs/specs/README.md`, `docs/specs/platform.md`, `api/openapi.yaml`, `scripts/sql/init.sql`, `scripts/k8s/` (ConfigMap de schema, se existir), `scripts/docker/mockserver/expectations.json`, `.env.example`, `docker-compose.yaml`, `README.md`, `AGENTS.md` e testes.
+- Atualização de `docs/specs/001-autorizacao-de-transacao/{spec.md,plan.md,tasks.md}`, `docs/specs/platform.md`, `README.md`, `AGENTS.md`, `scripts/sql/init.sql`, `scripts/k8s/` (se aplicável), `scripts/docker/mockserver/expectations.json`, `.env.example`, `docker-compose.yaml` e testes, conforme aplicável; o OpenAPI e as tabelas externas de resposta de README/platform permanecem restritos a `00/05/51/94` (ver decisão D62).
+- **[Revisão 2027-01-01]** Refatorar `internal/core/authorizer/domain` para uma única entidade `Authorization` (com `ID`, todos os dados de request, `Decision` e `CreatedAt`), mantendo `Decision` e `Scalar` como value objects internos e removendo `domain.Transaction`.
+- **[Revisão 2027-01-01]** Remover do domínio todos os identificadores que contenham "Transaction" (campos de dados e a constante `EntityTransaction`), renomeando-os para termos de domínio e movendo o literal/validação `entity="transaction"` para `pismowire`; `ports.Transaction` permanece como transação de banco e os nomes wire/SQL não mudam.
+- **[Revisão 2027-01-01]** Atualizar portas, caso de uso, `pismowire`, handler HTTP, adapters de antifraude/MySQL/SNS, `cmd/main.go` e testes para trafegar `domain.Authorization`; adicionar a porta de autenticação do portador e o adapter no-op fixo na composição, sem variável de ambiente.
+- **[Revisão 2027-01-01]** Definir no domínio/caso de uso/testes a recusa de autenticação `200/55/03` (persistida, sem SNS) e o mapeamento de falhas técnicas `504/503/502/500` (quando houver autenticador real), sem alterar OpenAPI/README nem o schema.
 
 ### Fora do escopo
 
-- Autenticação de PIN e `card-api` (removidos do fluxo).
+- Implementação de um autenticador real do portador, validação de PIN/senha/credenciais e serviço externo de autenticação; nesta revisão existe apenas a porta com adapter no-op sempre aprovador. O `card-api` permanece fora do escopo.
+- Alteração do contrato externo Pismo Zero Balance, dos 65 campos, do schema SQL, dos nomes de colunas, do evento SNS ou do OpenAPI/README para incluir `55/03`; o código de recusa `55/03` fica apenas na spec/refinamento/domínio/testes.
+- Reintrodução de variáveis `AUTH_SERVICE_*` ou de qualquer flag/configuração para o autenticador no-op.
+- Renomear `ports.Transaction` (interface de transação de banco) ou os nomes externos Pismo/SQL que contêm "transaction".
 - Implementação/ajuste real do `balances-api` neste repositório: a adaptação para aceitar `account_id` inteiro da Pismo é dependência externa em outro repo.
 - Serviço real de antifraude: ele é fictício/ainda não existe no portfólio; o contrato desta revisão envia todos os dados da request e mantém a resposta `{approved: bool}`, com mocks nos testes.
 - Processamento do clearing, captura, estorno, reversão, cancelamento e consulta de autorizações.
@@ -63,7 +74,8 @@ Resultado esperado: uma requisição Pismo válida é avaliada por antifraude e,
 | Nome | Tipo | Papel |
 |---|---|---|
 | Pismo | Ator/sistema externo | Envia o webhook Zero Balance em `POST /v1/authorizations` com o envelope de request e recebe a resposta HTTP. |
-| authorizer-api | Serviço (este repositório) | Valida o payload Pismo, verifica duplicidade, orquestra antifraude e `balances-api`, persiste decisões, publica aprovações no SNS e responde ao webhook. |
+| authorizer-api | Serviço (este repositório) | Valida o payload Pismo, verifica duplicidade, executa a etapa de autenticação (porta com adapter no-op), orquestra antifraude e `balances-api`, persiste decisões, publica aprovações no SNS e responde ao webhook. |
+| Autenticação do portador (porta + adapter no-op) | Componente interno | Etapa do domínio/caso de uso entre duplicidade e antifraude; o adapter no-op fixo em `cmd/main.go` aprova sempre, sem chamada externa, credencial ou variável de ambiente. Um autenticador real fica fora desta história. |
 | Serviço de antifraude | Sistema externo (fictício) | Recebe todos os dados da request Pismo e responde `{approved: bool}`; ainda não existe em produção, será mockado nos testes. |
 | balances-api | Sistema externo | Bloqueia o valor de liquidação no saldo da conta; precisa ser adaptado em outro repositório para aceitar o `account_id` da Pismo. |
 | MySQL | Banco de dados | Armazena todas as decisões de negócio na tabela `authorizations`. |
@@ -76,16 +88,19 @@ Resultado esperado: uma requisição Pismo válida é avaliada por antifraude e,
 
 1. A Pismo envia `POST /v1/authorizations` com `Content-Type: application/json` e o envelope `{id, entity, fields, card_metadata}`; o `authorizer-api` lê `x-cid` (ou gera um UUID quando ausente, devolvendo-o no header da resposta), resolve `x-tenant` pela autenticação da plataforma e aplica o deadline total de 2 segundos.
 2. O sistema valida o envelope e os campos de `fields` conforme a documentação Pismo (`Y` obrigatório, `N` opcional, `C` condicional), rejeitando campos desconhecidos no envelope/`fields` e aceitando as variações equivalentes do sample; se inválido, responde HTTP `400` com `{"error":"validation failed: <campo>"}` ou `{"error":"invalid payload"}`, sem chamar integrações, sem persistir e sem publicar evento.
-3. O sistema usa o `id` do envelope Pismo como `authorization_id` e verifica se já existe decisão persistida com esse identificador; se existir, responde HTTP `200` com `{is_approved:false, response_code:"94", merchant_denial_code:"03"}`, sem chamar integrações, sem novo registro e sem evento.
-4. O sistema envia todos os dados da request Pismo ao antifraude (`POST {ANTIFRAUD_URL}/v1/fraud-evaluations`) com `x-cid` e `x-tenant`; se houver falha técnica, responde `504`/`503`/`502`/`500` sem persistir e sem publicar evento. Se o antifraude recusar, o sistema persiste a decisão de negócio (`is_approved=false`, `response_code="05"`, `merchant_denial_code="03"`) na tabela `authorizations`, sem publicar SNS, e responde HTTP `200` com esses três campos.
-5. Se o antifraude aprovar, o sistema chama `balances-api` (`POST {BALANCES_API_URL}/v1/balances/accounts/entries`) com `account_id` = `fields.account_id` convertido para string, `org_id` = `x-tenant`, `processing_code` = `fields.processing_code`, `correlation_id` UUID gerado e o bloqueio de `amount_settlement` convertido para decimal com 2 casas (`available` DEBIT com `consider_available_balance` e `blocked` CREDIT). Se o `balances-api` indicar saldo insuficiente, o sistema persiste a decisão (`is_approved=false`, `response_code="51"`, `merchant_denial_code="02"`), sem SNS, e responde HTTP `200`; falhas técnicas respondem `5xx` sem persistir e sem evento.
-6. Se o `balances-api` confirmar o bloqueio, o sistema persiste a aprovação (`is_approved=true`, `response_code="00"`, `merchant_denial_code` nulo/omitido) e publica o evento `authorization.approved` no SNS dentro da mesma transação, fazendo commit somente após o sucesso do SNS; em seguida responde HTTP `200` com `{is_approved:true, response_code:"00"}`.
-7. O evento SNS publicado contém `event_id`, `event_type: "authorization.approved"`, `event_date` e `event_data` com todos os campos de request Pismo (envelope `id`, `entity`, `fields`, `card_metadata`), os três campos essenciais de resposta, `created_at`, `x_cid` e `x_tenant`; o payload não é logado.
-8. O fluxo inteiro (validação, antifraude, `balances-api`, persistência, publicação e resposta) deve caber no deadline total de 2 segundos; cada chamada externa mantém timeout configurável subordinado a esse deadline.
+3. O sistema usa o `id` do envelope Pismo como `authorization_id` e verifica se já existe decisão persistida com esse identificador; se existir, responde HTTP `200` com `{is_approved:false, response_code:"94", merchant_denial_code:"03"}`, sem chamar autenticação, antifraude ou `balances-api`, sem novo registro e sem evento.
+4. **Autenticação do portador (revisão 2027-01-01)**: o caso de uso chama a porta `Authenticator` com a `Authorization` e os metadados de correlação/tenant. Na composição atual, o adapter no-op sempre aprova, sem chamada externa, credencial ou variável de ambiente. Se um autenticador real recusar, o sistema persiste a decisão (`is_approved=false`, `response_code="55"`, `merchant_denial_code="03"`) na tabela `authorizations`, sem SNS, não chama antifraude nem `balances-api`, e responde HTTP `200` com esses três campos. Falhas técnicas do autenticador seguem o mapeamento `504`/`503`/`502`/`500`, sem persistir e sem publicar evento.
+5. O sistema envia todos os dados da request Pismo ao antifraude (`POST {ANTIFRAUD_URL}/v1/fraud-evaluations`) com `x-cid` e `x-tenant`; se houver falha técnica, responde `504`/`503`/`502`/`500` sem persistir e sem publicar evento. Se o antifraude recusar, o sistema persiste a decisão de negócio (`is_approved=false`, `response_code="05"`, `merchant_denial_code="03"`) na tabela `authorizations`, sem publicar SNS, e responde HTTP `200` com esses três campos.
+6. Se o antifraude aprovar, o sistema chama `balances-api` (`POST {BALANCES_API_URL}/v1/balances/accounts/entries`) com `account_id` = `fields.account_id` convertido para string, `org_id` = `x-tenant`, `processing_code` = `fields.processing_code`, `correlation_id` UUID gerado e o bloqueio de `amount_settlement` convertido para decimal com 2 casas (`available` DEBIT com `consider_available_balance` e `blocked` CREDIT). Se o `balances-api` indicar saldo insuficiente, o sistema persiste a decisão (`is_approved=false`, `response_code="51"`, `merchant_denial_code="02"`), sem SNS, e responde HTTP `200`; falhas técnicas respondem `5xx` sem persistir e sem evento.
+7. Se o `balances-api` confirmar o bloqueio, o sistema persiste a aprovação (`is_approved=true`, `response_code="00"`, `merchant_denial_code` nulo/omitido) e publica o evento `authorization.approved` no SNS dentro da mesma transação, fazendo commit somente após o sucesso do SNS; em seguida responde HTTP `200` com `{is_approved:true, response_code:"00"}`.
+8. O evento SNS publicado contém `event_id`, `event_type: "authorization.approved"`, `event_date` e `event_data` com todos os campos de request Pismo (envelope `id`, `entity`, `fields`, `card_metadata`), os três campos essenciais de resposta, `created_at`, `x_cid` e `x_tenant`; o payload não é logado.
+9. O fluxo inteiro (validação, autenticação, antifraude, `balances-api`, persistência, publicação e resposta) deve caber no deadline total de 2 segundos; cada chamada externa mantém timeout configurável subordinado a esse deadline.
 
 ### Fluxos alternativos
 
-- Quando o `id` Pismo já existir em qualquer decisão persistida (aprovada ou recusada), a resposta é HTTP `200` com `is_approved:false`, `response_code:"94"`, `merchant_denial_code:"03"`, sem integrações, sem novo registro e sem SNS.
+- Quando o `id` Pismo já existir em qualquer decisão persistida (aprovada ou recusada, inclusive recusa de autenticação), a resposta é HTTP `200` com `is_approved:false`, `response_code:"94"`, `merchant_denial_code:"03"`, sem autenticação, integrações, novo registro ou SNS.
+- Quando um autenticador real recusar o portador (o no-op atual nunca recusa), a resposta é HTTP `200` com `{is_approved:false, response_code:"55", merchant_denial_code:"03"}`; a decisão é persistida e não há chamada a antifraude/`balances-api` nem evento SNS.
+- Quando um autenticador real falhar tecnicamente (timeout/indisponibilidade/resposta inválida/falha interna), o fluxo para sem persistir decisão e sem publicar evento, respondendo `504`/`503`/`502`/`500` com `{"error":"..."}`; o no-op atual nunca falha.
 - Quando o antifraude recusar, a resposta é HTTP `200` com `{is_approved:false, response_code:"05", merchant_denial_code:"03"}`; a decisão é persistida e não há evento SNS.
 - Quando o `balances-api` indicar saldo insuficiente (`ERR0003` com `insuficient balance`), a resposta é HTTP `200` com `{is_approved:false, response_code:"51", merchant_denial_code:"02"}`; a decisão é persistida e não há evento SNS.
 - Quando o payload for inválido (JSON malformado, campo `Y` ausente, campo desconhecido no envelope/`fields`, tipo/condição inválida etc.), a resposta é HTTP `400` com `{"error":"invalid payload"}` ou `{"error":"validation failed: <campo>"}`, sem persistência, sem integrações e sem evento.
@@ -100,7 +115,9 @@ Resultado esperado: uma requisição Pismo válida é avaliada por antifraude e,
 | JSON inválido, campo `Y` ausente, campo desconhecido no envelope/`fields` ou tipo/condição inválida | Não chamar integrações, não persistir e não publicar evento | HTTP `400` (`{"error":"invalid payload"}` ou `{"error":"validation failed: <campo>"}`) |
 | Recusa do antifraude | Persistir decisão de negócio; não publicar SNS | HTTP `200`, `is_approved:false`, `response_code:"05"`, `merchant_denial_code:"03"` |
 | Saldo insuficiente no `balances-api` | Persistir decisão de negócio; não publicar SNS | HTTP `200`, `is_approved:false`, `response_code:"51"`, `merchant_denial_code:"02"` |
-| Requisição duplicada (`id` Pismo já existente em qualquer decisão) | Não chamar integrações, não inserir novo registro e não publicar evento | HTTP `200`, `is_approved:false`, `response_code:"94"`, `merchant_denial_code:"03"` |
+| Requisição duplicada (`id` Pismo já existente em qualquer decisão) | Não chamar autenticação/integrações, não inserir novo registro e não publicar evento | HTTP `200`, `is_approved:false`, `response_code:"94"`, `merchant_denial_code:"03"` |
+| Recusa de autenticação (somente com autenticador real; no-op nunca recusa) | Persistir decisão de negócio; não chamar antifraude/`balances-api` nem publicar SNS | HTTP `200`, `is_approved:false`, `response_code:"55"`, `merchant_denial_code:"03"` |
+| Falha técnica da autenticação (somente com autenticador real; no-op nunca falha) | Não persistir e não publicar evento | HTTP `504`/`503`/`502`/`500` conforme classificação |
 | Timeout em serviço externo | Não persistir e não publicar evento | HTTP `504` (`{"error":"dependency timeout"}`) |
 | Limite total de 2 segundos excedido | Interromper/cancelar o processamento; não persistir e não publicar evento; a Pismo responde ao cliente por conta própria | HTTP `504` (`{"error":"dependency timeout"}`) |
 | Serviço externo indisponível | Não persistir e não publicar evento | HTTP `503` (`{"error":"dependency unavailable"}`) |
@@ -117,12 +134,12 @@ Resultado esperado: uma requisição Pismo válida é avaliada por antifraude e,
 | RN-04 | O request segue o envelope do sample `{id, entity, fields, card_metadata}`; `entity` deve ser `transaction`; `card_metadata` é objeto JSON livre no nível raiz, podendo conter `account_owner_data`, `additional_service_result_data` e `additional_service_request_data`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 4) + documentação Pismo |
 | RN-05 | A validação segue a coluna `Req` da Pismo (`Y` obrigatório, `N` opcional, `C` condicional), rejeita campos desconhecidos no envelope/`fields` e aceita variações equivalentes entre tabela, descrição e sample nos casos contraditórios (ex.: `processing_code` `"00"` ou 6 dígitos; `entry_mode` opcional; `cardholder_postal_code` e `network_score` como string ou número). | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 4) + documentação Pismo |
 | RN-06 | O `id` do envelope Pismo é usado como `authorization_id` único; qualquer decisão anterior (aprovada ou recusada) com o mesmo `id` é duplicidade e responde `200` com `is_approved:false`, `response_code:"94"`, `merchant_denial_code:"03"`, sem efeitos. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 4) |
-| RN-07 | O fluxo interno chama antifraude e depois `balances-api`; autenticação de PIN e `card-api` são removidos. O antifraude recebe todos os dados da request Pismo. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 5) |
-| RN-08 | Recusas de negócio de antifraude (`05/03`) e saldo (`51/02`) são persistidas em `authorizations`, não publicam SNS e respondem HTTP `200`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+| RN-07 | **Alterada em 2027-01-01 (revisão Authorization única):** o fluxo interno segue duplicidade → autenticação do portador (porta com adapter no-op fixo) → antifraude → `balances-api`; o serviço externo de PIN e o `card-api` continuam fora do escopo. O antifraude recebe todos os dados da request Pismo. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 5); alterada na revisão 2027-01-01 |
+| RN-08 | **Alterada em 2027-01-01:** recusas de negócio de antifraude (`05/03`), saldo (`51/02`) e, quando houver autenticador real, autenticação (`55/03`) são persistidas em `authorizations`, não publicam SNS e respondem HTTP `200`; o no-op atual nunca produz `55/03`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3; revisão 2027-01-01) |
 | RN-09 | Todas as decisões de negócio são persistidas; o SNS publica somente aprovações, com `event_type` `authorization.approved`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
 | RN-10 | No `balances-api`, o valor bloqueado é `amount_settlement` convertido para decimal com 2 casas (unidades maiores); `account_id` é o inteiro Pismo convertido para string; `processing_code` é repassado; `org_id` é `x-tenant`; `correlation_id` é UUID; os impactos permanecem `available` DEBIT com `consider_available_balance` e `blocked` CREDIT. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 3) + contrato atual do `balances-api` |
 | RN-11 | O `balances-api` precisa ser adaptado em outro repositório para aceitar o `account_id` inteiro da Pismo como string; esta revisão registra a dependência e envia o valor stringificado. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
-| RN-12 | A resposta de negócio é HTTP `200`: aprovação `{is_approved:true, response_code:"00"}` sem `merchant_denial_code`; antifraude `{false,"05","03"}`; saldo `{false,"51","02"}`; duplicidade `{false,"94","03"}`. Não há `mti` nem `authorization_id_response` na resposta. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+| RN-12 | A resposta de negócio é HTTP `200`: aprovação `{is_approved:true, response_code:"00"}` sem `merchant_denial_code`; antifraude `{false,"05","03"}`; saldo `{false,"51","02"}`; duplicidade `{false,"94","03"}`; autenticação `{false,"55","03"}` reservada ao domínio/caso de uso para um autenticador real (não produzida pelo no-op e não documentada no OpenAPI/README). Não há `mti` nem `authorization_id_response` na resposta. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3); ampliada na revisão 2027-01-01 |
 | RN-13 | Validação inválida → HTTP `400`; timeout/deadline → `504`; indisponível → `503`; resposta inválida → `502`; falha interna → `500`; corpos de erro mantêm `{"error":"mensagem curta"}`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) + decisão anterior preservada |
 | RN-14 | Falhas técnicas não persistem decisão nem publicam evento; o limite total de 2 segundos e os timeouts configuráveis por chamada permanecem. | Confirmado pelo usuário (decisões anteriores preservadas) + revisão 2026-12-30 |
 | RN-15 | O schema da tabela `authorizations` é substituído na mesma tabela: remove as 20 colunas legadas e cria colunas explícitas para os campos Pismo escalares e colunas JSON para objetos/listas, além dos três campos de resposta e `created_at`; não há migração de dados legados. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 4) |
@@ -133,12 +150,31 @@ Resultado esperado: uma requisição Pismo válida é avaliada por antifraude e,
 | RN-20 | O contrato HTTP é breaking change: requisições do contrato legado de 20 campos são rejeitadas como payload inválido; configuração, mocks, OpenAPI, documentação, schema e testes são atualizados na mesma alteração. | Confirmado pelo usuário (revisão 2026-12-30) + `docs/specs/platform.md` |
 | RN-21 | O `response_code` e o `denial_code` recebidos no request Pismo são dados do payload (persistidos/propagados), não a decisão retornada pelo `authorizer-api`. | Documentação Pismo + revisão 2026-12-30 |
 | RN-22 | O timestamp `transaction_timestamp` é aceito no formato local `yyyy-MM-ddThh:mm:ss` sem TZ e persistido/encaminhado conforme o contrato Pismo; não há derivação de MTI de resposta. | Documentação Pismo + revisão 2026-12-30 |
+| RN-23 | O domínio tem uma única entidade, `Authorization`, contendo `ID` (id Pismo), todos os dados de request, `Decision` (value object com `IsApproved`, `ResponseCode`, `MerchantDenialCode`) e `CreatedAt`; `Scalar` permanece como value object interno e `domain.Transaction` deixa de existir. | Confirmado pelo usuário (revisão 2027-01-01, Rodadas 1 e 2) |
+| RN-24 | Todos os identificadores de domínio com o termo "Transaction" são removidos/renomeados (incluindo `AmountTransaction`, `TransactionTimestamp`, `TransactionType`, `ChipTransactionDate`, `ChipTransactionType`, `ChipTransactionCurrencyCode`, `ChipApplicationTransactionCounter` e a constante `EntityTransaction`); o literal/validação `entity="transaction"` fica em `pismowire`, enquanto nomes wire Pismo, colunas SQL e `ports.Transaction` (transação de banco) permanecem inalterados. | Confirmado pelo usuário (revisão 2027-01-01, Rodada 4) |
+| RN-25 | A autenticação do portador é uma etapa do caso de uso via porta `Authenticator`; nesta história o adapter injetado em `cmd/main.go` é um no-op fixo que sempre aprova, sem chamada externa, credencial, flag ou variável de ambiente. | Confirmado pelo usuário (revisão 2027-01-01, Rodadas 2 e 3) |
+| RN-26 | A ordem do fluxo é duplicidade → autenticação (no-op) → antifraude → `balances-api`; duplicidade não chama autenticação nem integrações. | Confirmado pelo usuário (revisão 2027-01-01, Rodada 2) |
+| RN-27 | Com um autenticador real, recusa de autenticação retorna HTTP `200` com `is_approved:false`, `response_code:"55"` e `merchant_denial_code:"03"`, persiste a decisão em `authorizations` sem SNS e não chama antifraude/`balances-api`; o no-op atual nunca recusa. | Confirmado pelo usuário (revisão 2027-01-01, Rodada 2) |
+| RN-28 | Com um autenticador real, falhas técnicas da autenticação seguem o mapeamento vigente: timeout/deadline `504`, indisponibilidade `503`, resposta inválida `502`, falha interna `500`, sem persistir decisão nem publicar evento; o no-op atual nunca falha. | Confirmado pelo usuário (revisão 2027-01-01, Rodada 3) |
+| RN-29 | O comportamento `55/03` é documentado apenas na spec/refinamento/domínio/testes; OpenAPI e tabelas externas de resposta de README/platform continuam apenas com `00/05/51/94`. | Confirmado pelo usuário (revisão 2027-01-01, Rodada 3) |
+| RN-30 | Todas as decisões vigentes do 001 (contrato Pismo e 65 campos, respostas/status, headers `x-cid`/`x-tenant`, deadline de 2s, persistência de decisões, schema, evento SNS, antifraude, `balances-api`, sem `card-api` e sem migração) são mantidas; esta revisão não altera schema nem adiciona variável de ambiente. | Confirmado pelo usuário (revisão 2027-01-01, Rodada 3) |
+| RN-31 | Portas, caso de uso, `pismowire`, handler HTTP, adapters de antifraude/MySQL/SNS, `cmd/main.go` e testes passam a trafegar `domain.Authorization`; `internal/core` permanece sem JSON, tags de transporte, Pismo, `pismowire` ou validação de payload. | Confirmado pelo usuário (revisão 2027-01-01, Rodadas 1 e 4) + `docs/specs/platform.md`/`AGENTS.md` |
 
 ## Contratos e Dados
 
+### Modelo de domínio interno (revisão 2027-01-01)
+
+O contrato externo Pismo descrito abaixo não muda. No domínio, `domain.Transaction` é removido e todos os dados da requisição passam para uma única entidade:
+
+- `Authorization`: `ID` (o `id` do envelope Pismo, usado como chave de duplicidade), todos os dados de request (incluindo `Entity` e `CardMetadata`), `Decision` (value object) e `CreatedAt`.
+- Value objects internos: `Decision` (`IsApproved`, `ResponseCode`, `MerchantDenialCode`) e `Scalar` (mantido para valores textuais/numéricos flexíveis).
+- Identificadores de domínio com "Transaction" são renomeados para termos de domínio; a lista atual inclui `AmountTransaction`, `TransactionTimestamp`, `TransactionType`, `ChipTransactionDate`, `ChipTransactionType`, `ChipTransactionCurrencyCode`, `ChipApplicationTransactionCounter` e a constante `EntityTransaction`. O literal/validação `entity="transaction"` passa a ficar somente em `pismowire`; os nomes wire Pismo e as colunas SQL permanecem inalterados.
+- Portas: `AuthorizeInput` carrega `domain.Authorization`; `FraudEvaluator`, `AuthorizationRepository`/`EventPublisher` e o adapter de SNS/MySQL recebem `domain.Authorization`; nova porta de saída `Authenticator` recebe `domain.Authorization` e `RequestMetadata` e retorna `(approved bool, err error)`. `ports.Transaction` permanece como interface de transação de banco.
+- `internal/adapters/pismowire` continua sendo a única camada com DTOs, tags JSON, decode estrito e validação do contrato Pismo, mapeando Pismo ↔ `domain.Authorization` 1:1.
+
 ### Entrada / requisição (ou comando)
 
-`POST /v1/authorizations`, `Content-Type: application/json`, corpo JSON com o envelope do webhook Zero Balance da Pismo (limite de corpo permanece 1 MiB). O envelope contém `id`, `entity`, `fields` e `card_metadata`:
+`POST /v1/authorizations`, `Content-Type: application/json`, corpo JSON com o envelope do webhook Zero Balance da Pismo (limite de corpo permanece 1 MiB). O envelope contém `id`, `entity`, `fields` e `card_metadata`. Os nomes de campos desta tabela são os nomes wire Pismo, mantidos em `pismowire`; os nomes internos do domínio podem diferir apenas para eliminar o termo "Transaction":
 
 | Campo/parâmetro | Tipo | Obrigatório | Regra |
 |---|---|---|---|
@@ -235,9 +271,9 @@ JSON em `snake_case` para respostas de negócio HTTP `200`:
 
 | Campo | Tipo | Regra |
 |---|---|---|
-| `is_approved` | bool | `true` na aprovação; `false` em recusas de antifraude, saldo e duplicidade. |
-| `response_code` | string | 2 dígitos: `00` aprovada; `05` recusa antifraude; `51` saldo insuficiente; `94` duplicidade. |
-| `merchant_denial_code` | string | `03` (não tentar novamente) para recusa antifraude e duplicidade; `02` (não aprovar neste momento) para saldo insuficiente; omitido na aprovação. |
+| `is_approved` | bool | `true` na aprovação; `false` em recusas de autenticação, antifraude, saldo e duplicidade. |
+| `response_code` | string | 2 dígitos: `00` aprovada; `05` recusa antifraude; `51` saldo insuficiente; `94` duplicidade; `55` recusa de autenticação (somente com autenticador real; o no-op atual nunca emite e o OpenAPI/README não listam `55`). |
+| `merchant_denial_code` | string | `03` (não tentar novamente) para recusa de autenticação, antifraude e duplicidade; `02` (não aprovar neste momento) para saldo insuficiente; omitido na aprovação. |
 
 Mapa de respostas de negócio:
 
@@ -247,14 +283,16 @@ Mapa de respostas de negócio:
 | Recusa antifraude | `200` | `{"is_approved":false,"response_code":"05","merchant_denial_code":"03"}` |
 | Saldo insuficiente | `200` | `{"is_approved":false,"response_code":"51","merchant_denial_code":"02"}` |
 | Duplicidade | `200` | `{"is_approved":false,"response_code":"94","merchant_denial_code":"03"}` |
+| Recusa de autenticação (somente com autenticador real; no-op nunca emite) | `200` | `{"is_approved":false,"response_code":"55","merchant_denial_code":"03"}` |
 
-Não são retornados `mti`, `authorization_id`, `authorization_id_response` nem campos não essenciais da documentação Pismo. Erros de validação/técnicos mantêm o corpo `{"error":"mensagem curta"}`.
+A recusa de autenticação `55/03` é comportamento do domínio/caso de uso para um autenticador real e fica registrada apenas nesta spec/refinamento e nos testes; o OpenAPI e as tabelas externas de resposta de README/platform continuam apenas com `00/05/51/94` (D62). Não são retornados `mti`, `authorization_id`, `authorization_id_response` nem campos não essenciais da documentação Pismo. Erros de validação/técnicos mantêm o corpo `{"error":"mensagem curta"}`.
 
 Status HTTP: `200` para aprovação e recusas de negócio; `400` para validação; `502`/`503`/`504` para falhas técnicas externas; `500` para falha interna. O `x-cid` é devolvido no header da resposta (o recebido ou o UUID gerado quando ausente).
 
 ### Eventos, integrações e headers
 
-- **Headers**: `x-cid` é opcional na requisição; se recebido, é propagado e devolvido no header da resposta; se ausente, o `authorizer-api` gera um UUID, usa como correlação e devolve no header. `x-tenant` continua sendo obtido da autenticação da plataforma (gateway/Kong injeta e chamadas diretas exigem o header), e é propagado ao antifraude, `balances-api` e evento. `Authorization`/autenticação continuam sob responsabilidade da plataforma; o token não é persistido.
+- **Headers**: `x-cid` é opcional na requisição; se recebido, é propagado e devolvido no header da resposta; se ausente, o `authorizer-api` gera um UUID, usa como correlação e devolve no header. `x-tenant` continua sendo obtido da autenticação da plataforma (gateway/Kong injeta e chamadas diretas exigem o header), e é propagado ao antifraude, `balances-api` e evento. `Authorization`/autenticação da plataforma continuam sob responsabilidade do gateway; o token não é persistido.
+- **Autenticação do portador (porta/adaptador no-op)**: etapa interna entre duplicidade e antifraude. O adapter no-op injetado em `cmd/main.go` aprova sempre, sem chamada HTTP, sem credencial e sem variável de ambiente; não há integração com serviço de PIN nesta revisão. Um autenticador real fica fora do escopo, mas a porta/caso de uso já definem: recusa → decisão `55/03` persistida sem SNS e sem antifraude/`balances-api`; falha técnica → `504/503/502/500` sem persistência/SNS.
 - **Serviço de antifraude**: `POST {ANTIFRAUD_URL}/v1/fraud-evaluations` com todos os dados da request Pismo (envelope completo `{id, entity, fields, card_metadata}`), headers `x-cid` e `x-tenant`; resposta HTTP `200` `{approved: bool}`. O serviço é fictício/ainda não existe no portfólio; o contrato é mockado nos testes. Qualquer outro status, timeout ou resposta inválida é falha técnica.
 - **balances-api**: `POST {BALANCES_API_URL}/v1/balances/accounts/entries` com `correlation_id` UUID, `processing_code` = `fields.processing_code`, `account_id` = `fields.account_id` inteiro convertido para string, `org_id` = `x-tenant`, `impacts` com `available` DEBIT de `amount_settlement` (decimal com 2 casas) com regra `consider_available_balance` e `blocked` CREDIT do mesmo valor; headers `x-cid`/`x-tenant`. HTTP `200` confirma o bloqueio; HTTP `400` `ERR0003` contendo `insuficient balance` resulta em `51/02`; demais falhas são técnicas. Dependência: o `balances-api` precisa aceitar `account_id` Pismo (string de inteiro) em mudança separada em outro repositório.
 - **Tópico SNS**: publicar somente aprovações no tópico `SNS_TOPIC_ARN` (`authorizer-api-sns-topic` no ambiente local) com envelope `{event_id, event_type: "authorization.approved", event_data, event_date}`; `event_data` contém todos os campos de request Pismo (`id`, `entity`, `fields`, `card_metadata`), os três campos essenciais de resposta (`is_approved`, `response_code`, `merchant_denial_code`), `created_at`, `x_cid` e `x_tenant`. O publisher não loga o payload do evento.
@@ -268,8 +306,9 @@ Tabela MySQL `authorizations`, substituindo as colunas legadas na mesma tabela (
 - colunas explícitas para todos os campos escalares do envelope/`fields` Pismo, com nulabilidade conforme `Req` (`Y` obrigatório, `N`/`C` opcionais);
 - colunas JSON para objetos/listas (`card_metadata`, `original_network_data`, `validation_results`, e blocos condicionais conhecidos `account_owner_data`, `additional_service_result_data`, `additional_service_request_data`);
 - três campos essenciais da resposta: `is_approved BOOLEAN NOT NULL`, `response_code CHAR(2) NOT NULL`, `merchant_denial_code` anulável (nulo na aprovação);
-- todas as decisões de negócio (aprovadas e recusas de antifraude/saldo) são insertadas; duplicidade não insere novo registro; erros de validação/técnicos não são persistidos;
-- aprovações são inseridas em transação junto com a publicação do SNS, com commit após o sucesso do SNS; recusas de negócio são inseridas sem SNS.
+- todas as decisões de negócio (aprovadas, recusas de antifraude/saldo e, quando houver autenticador real, recusa de autenticação) são insertadas; duplicidade não insere novo registro; erros de validação/técnicos não são persistidos;
+- aprovações são inseridas em transação junto com a publicação do SNS, com commit após o sucesso do SNS; recusas de negócio são inseridas sem SNS;
+- a revisão 2027-01-01 não altera o schema, as colunas SQL nem o índice único; a recusa de autenticação usa os mesmos campos de decisão (`is_approved`, `response_code`, `merchant_denial_code`) e a renomeação de identificadores é apenas no domínio, mantendo o mapeamento para as colunas atuais no adapter MySQL.
 
 A alteração é feita em `scripts/sql/init.sql` (projeto sem ferramenta de migração) e o ConfigMap de schema em `scripts/k8s/`, se existir, deve ficar alinhado. Um volume MySQL local antigo precisa ser recriado.
 
@@ -281,19 +320,20 @@ A alteração é feita em `scripts/sql/init.sql` (projeto sem ferramenta de migr
 | Recusa do antifraude | HTTP `200` | `{"is_approved":false,"response_code":"05","merchant_denial_code":"03"}` (persistida, sem SNS) |
 | Saldo insuficiente no `balances-api` | HTTP `200` | `{"is_approved":false,"response_code":"51","merchant_denial_code":"02"}` (persistida, sem SNS) |
 | Duplicidade (`id` Pismo já persistido) | HTTP `200` | `{"is_approved":false,"response_code":"94","merchant_denial_code":"03"}` (sem novo registro/SNS) |
-| Timeout externo ou limite total de 2s | HTTP `504` | `{"error":"dependency timeout"}` |
-| Serviço externo indisponível | HTTP `503` | `{"error":"dependency unavailable"}` |
-| Resposta inválida de serviço externo | HTTP `502` | `{"error":"invalid dependency response"}` |
-| Falha interna | HTTP `500` | `{"error":"internal server error"}` |
+| Recusa de autenticação (somente com autenticador real; no-op nunca emite) | HTTP `200` | `{"is_approved":false,"response_code":"55","merchant_denial_code":"03"}` (persistida, sem SNS nem antifraude/`balances-api`) |
+| Timeout externo ou limite total de 2s (inclusive autenticação com autenticador real) | HTTP `504` | `{"error":"dependency timeout"}` |
+| Serviço externo indisponível (inclusive autenticação com autenticador real) | HTTP `503` | `{"error":"dependency unavailable"}` |
+| Resposta inválida de serviço externo (inclusive autenticação com autenticador real) | HTTP `502` | `{"error":"invalid dependency response"}` |
+| Falha interna (inclusive autenticação com autenticador real) | HTTP `500` | `{"error":"internal server error"}` |
 
 ## Requisitos Não Funcionais
 
-- **Segurança/isolamento**: manter a rota atrás do middleware de auth do `core-sdk`/gateway com `x-tenant`; propagar `x-tenant`. Logs não gravam body (`LogRequestBody=false`) nem dados sensíveis do payload Pismo (ex.: `cvv_data`, `chip_cryptogram_information_data`, `card_metadata`, dados do portador/documento); tokens de `Authorization` não são persistidos. Persistir os campos necessários conforme o escopo, protegendo credenciais.
-- **Observabilidade**: toda requisição passa por tracer/logger/telemetria do `core-sdk`; `x-cid` é recebido ou gerado, propagado às chamadas externas e ao evento e devolvido no header da resposta; usar spans e logs estruturados sem body/dados sensíveis, com atributos de negócio não sensíveis (ex.: `authorization_id`/`id` Pismo, `response_code`).
-- **Performance/limites**: a autorização deve ser concluída em até **2 segundos**, considerando validação + chamadas externas + persistência + publicação + resposta; se exceder, o processamento é interrompido/cancelado, o `authorizer-api` responde HTTP `504` e não grava decisão nem publica evento. Cada chamada externa tem timeout configurável subordinado ao deadline total (defaults anteriores preservados). Corpo máximo de 1 MiB; sem paginação; duplicidade usa índice `UNIQUE` em `authorization_id`.
-- **Configuração/ambiente**: reutilizar `MYSQL_*`, `SNS_TOPIC_ARN`, `AWS_*`, `ANTIFRAUD_URL`/`ANTIFRAUD_TIMEOUT` e `BALANCES_API_URL`/`BALANCES_API_TIMEOUT`; remover configuração e mocks de autenticação de PIN e `card-api` (`AUTH_SERVICE_*`, `CARD_API_*`). Nenhuma nova variável obrigatória para `x-cid` (UUID gerado em runtime).
-- **Compatibilidade/retrocompatibilidade**: breaking change no mesmo endpoint `POST /v1/authorizations`; o contrato legado de 20 campos deixa de ser aceito. Atualizar na mesma alteração `api/openapi.yaml`, `scripts/docker/mockserver/expectations.json`, `docs/specs/001-autorizacao-de-transacao/{spec.md,plan.md,tasks.md}`, `docs/specs/README.md`, `docs/specs/platform.md`, `scripts/sql/init.sql`, `scripts/k8s/`, `.env.example`, `docker-compose.yaml`, `README.md`, `AGENTS.md` e testes. Sem ferramenta de migração; recriar volume MySQL local antigo.
-- **Outros**: valores monetários/decimal no domínio com `shopspring/decimal` (nunca `float64`), conforme a constituição; arquitetura hexagonal (core sem adapters/transporte/config); persistência transacional antes de efeito externo conforme fluxo; respostas de erro sem detalhes internos.
+- **Segurança/isolamento**: manter a rota atrás do middleware de auth do `core-sdk`/gateway com `x-tenant`; propagar `x-tenant`. Logs não gravam body (`LogRequestBody=false`) nem dados sensíveis do payload Pismo (ex.: `cvv_data`, `chip_cryptogram_information_data`, `card_metadata`, dados do portador/documento); tokens de `Authorization` não são persistidos. A etapa de autenticação do portador desta revisão é um no-op sem credencial; quando houver autenticador real, ele deve ficar atrás da porta do domínio, sem persistir/logar credenciais e subordinado ao deadline. Persistir os campos necessários conforme o escopo, protegendo credenciais.
+- **Observabilidade**: toda requisição passa por tracer/logger/telemetria do `core-sdk`; `x-cid` é recebido ou gerado, propagado às chamadas externas e ao evento e devolvido no header da resposta; usar spans e logs estruturados sem body/dados sensíveis, com atributos de negócio não sensíveis (ex.: `authorization_id`/`id` Pismo, `response_code`). A etapa de autenticação tem span próprio, como as demais etapas do caso de uso.
+- **Performance/limites**: a autorização deve ser concluída em até **2 segundos**, considerando validação + autenticação + chamadas externas + persistência + publicação + resposta; se exceder, o processamento é interrompido/cancelado, o `authorizer-api` responde HTTP `504` e não grava decisão nem publica evento. Cada chamada externa tem timeout configurável subordinado ao deadline total (defaults anteriores preservados); o no-op não adiciona chamada nem timeout. Corpo máximo de 1 MiB; sem paginação; duplicidade usa índice `UNIQUE` em `authorization_id`.
+- **Configuração/ambiente**: reutilizar `MYSQL_*`, `SNS_TOPIC_ARN`, `AWS_*`, `ANTIFRAUD_URL`/`ANTIFRAUD_TIMEOUT` e `BALANCES_API_URL`/`BALANCES_API_TIMEOUT`; `AUTH_SERVICE_*` e `CARD_API_*` continuam removidas e não há flag/variável nova para o autenticador no-op (fixo em `cmd/main.go`). Nenhuma nova variável obrigatória para `x-cid` (UUID gerado em runtime).
+- **Compatibilidade/retrocompatibilidade**: o endpoint `POST /v1/authorizations` e o contrato Pismo Zero Balance (envelope, 65 campos, validação, respostas `00/05/51/94`, erros e headers) permanecem inalterados; o contrato legado de 20 campos continua rejeitado. A refatoração de domínio é interna (troca `domain.Transaction` por `domain.Authorization`, renomeia identificadores internos e adiciona a porta de autenticação), sem mudança de wire/SQL/schema; a recusa `55/03` não entra no OpenAPI/README. Atualizar na revisão de implementação `docs/specs/001-autorizacao-de-transacao/{spec.md,plan.md,tasks.md}`, `docs/specs/platform.md`, `README.md`, `AGENTS.md` e testes; `api/openapi.yaml`, DDL, mocks, `.env.example`, compose e ConfigMap não precisam mudar (exceto se já refletirem a nomenclatura de domínio em comentários, sem alterar contrato). Sem ferramenta de migração.
+- **Outros**: valores monetários/decimal no domínio com `shopspring/decimal` (nunca `float64`), conforme a constituição; arquitetura hexagonal (`internal/core` sem adapters/transporte/config, sem JSON/tags Pismo/validação de payload); uma única entidade de domínio `Authorization`, com `Decision`/`Scalar` como value objects; `ports.Transaction` é apenas transação de banco; persistência transacional antes de efeito externo conforme fluxo; respostas de erro sem detalhes internos.
 
 ## Critérios de Aceite Preliminares
 
@@ -379,6 +419,79 @@ Como operador do serviço, quero que a persistência, o evento e a documentaçã
 2. **Dado** uma aprovação, **Quando** o evento SNS é inspecionado, **Então** `event_type` é `authorization.approved` e `event_data` contém todos os campos de request Pismo, os três campos de resposta, `created_at`, `x_cid` e `x_tenant`.
 3. **Dado** um payload do contrato legado de 20 campos, **Quando** enviado ao endpoint, **Então** é rejeitado com HTTP `400`; OpenAPI, mocks, README, platform/AGENTS e demais documentos descrevem o novo contrato Pismo e a remoção de PIN/`card-api`.
 
+### Critérios de Aceite da Revisão 2027-01-01
+
+> Os cenários desta revisão foram apresentados e confirmados como US1–US5; neste arquivo são registrados como US7–US11 para não colidir com os critérios US1–US6 vigentes da revisão Pismo de 2026-12-30.
+
+#### US7 — Domínio com uma única entidade `Authorization` (Prioridade: P1)
+
+Como mantenedor do `authorizer-api`, quero que o domínio tenha apenas a entidade `Authorization`, sem `Transaction`, para representar a autorização sem acoplar o modelo à processadora.
+
+**Por que esta prioridade**: elimina o termo/entidade incorreta no domínio e direciona a modelagem para o negócio de autorização.
+
+**Teste independente**: inspecionar `internal/core/authorizer/domain` e compilar/testar o core e os adapters usando `domain.Authorization`.
+
+**Cenários de aceitação**:
+
+1. **Dado** o domínio `internal/core/authorizer/domain`, **Quando** inspecionado, **Então** existe apenas a entidade `Authorization` (com `ID`, dados de request, `Decision` e `CreatedAt`), `Decision`/`Scalar` permanecem value objects internos e não existe o tipo `Transaction`.
+2. **Dado** o pacote `internal/core/**`, **Quando** inspecionado, **Então** não contém JSON/tags de transporte, `pismowire`, validação de payload nem identificadores de domínio com o termo "Transaction"; o literal/validação `entity="transaction"` e os nomes wire Pismo ficam em `pismowire`.
+3. **Dado** portas, caso de uso, `pismowire`, handler, antifraude, MySQL, SNS e testes, **Quando** compilados, **Então** todos usam `domain.Authorization`; `ports.Transaction` permanece apenas como interface de transação de banco; `make arch-check`, `go test ./...`, `go build ./...`, `go vet ./...` e `gofmt -l .` passam.
+
+#### US8 — Fluxo principal preservado com autenticação no-op antes do antifraude (Prioridade: P1)
+
+Como cliente Pismo, quero que o fluxo continue respondendo e persistindo como antes, agora com a etapa de autenticação modelada via porta/no-op antes do risco.
+
+**Por que esta prioridade**: garante que a refatoração de domínio e a nova etapa não alterem o contrato externo nem a ordem de efeitos.
+
+**Teste independente**: payload Pismo válido com fakes/mocks de autenticação no-op, antifraude aprovando e `balances-api` bloqueando; verificar ordem das chamadas, persistência, SNS e resposta.
+
+**Cenários de aceitação**:
+
+1. **Dado** um payload Pismo válido e `id` não duplicado, **Quando** processado, **Então** a ordem é duplicidade → autenticação (no-op aprova) → antifraude → `balances-api` → persistência → SNS, com a mesma resposta HTTP `200` e mesmos campos/headers do contrato Pismo atual.
+2. **Dado** que o `id` Pismo já existe em qualquer decisão persistida, **Quando** processado, **Então** retorna `200` com `is_approved:false`, `response_code:"94"`, `merchant_denial_code:"03"`, sem chamar autenticação, antifraude ou `balances-api`, sem novo registro e sem SNS.
+3. **Dado** o fluxo aprovado, **Quando** inspecionados banco, SNS e chamadas, **Então** a persistência e o evento permanecem com todos os dados Pismo e metadados atuais; o antifraude recebe o envelope completo e o `balances-api` recebe `account_id` stringificado, `processing_code` do payload, `org_id=x-tenant` e `amount_settlement` decimal com 2 casas.
+
+#### US9 — Recusa de autenticação `55/03` (Prioridade: P1)
+
+Como operador do serviço, quero que uma recusa de autenticação (quando houver autenticador real) seja auditada e respondida de forma consistente, sem chamar antifraude/`balances-api` nem publicar SNS.
+
+**Por que esta prioridade**: prepara a porta de autenticação sem alterar o contrato externo atual (o no-op nunca recusa).
+
+**Teste independente**: teste de caso de uso com fake `Authenticator` retornando `approved=false`, verificando resposta, persistência, ausência de antifraude/`balances-api` e ausência de SNS.
+
+**Cenários de aceitação**:
+
+1. **Dado** um payload Pismo válido não duplicado e um authenticator falso recusando, **Quando** processado, **Então** a resposta é HTTP `200` com `{"is_approved":false,"response_code":"55","merchant_denial_code":"03"}`, a decisão é persistida em `authorizations` e nenhum evento SNS é publicado.
+2. **Dado** o mesmo cenário de recusa de autenticação, **Quando** as integrações são observadas, **Então** antifraude e `balances-api` não são chamados; com `id` já existente, a duplicidade `94/03` prevalece sem chamar autenticação.
+3. **Dado** o adapter no-op fixo em `cmd/main.go`, **Quando** o fluxo real é executado, **Então** ele sempre aprova, não faz chamada HTTP, não lê credencial e não há variável `AUTH_SERVICE_*`/flag de autenticador.
+
+#### US10 — Falha técnica da autenticação (Prioridade: P1)
+
+Como operador do serviço, quero que falhas técnicas de um autenticador real sejam classificadas como as demais integrações, sem persistência nem evento.
+
+**Por que esta prioridade**: evita mascarar indisponibilidade como recusa de negócio e mantém a consistência do fluxo.
+
+**Teste independente**: testes de caso de uso com fake `Authenticator` simulando timeout, indisponibilidade, resposta inválida e falha interna.
+
+**Cenários de aceitação**:
+
+1. **Dado** um payload Pismo válido não duplicado e um authenticator falso falhando, **Quando** processado, **Então** timeout/deadline retorna HTTP `504`, indisponibilidade `503`, resposta inválida `502` e falha interna `500`, com corpo `{"error":"..."}`.
+2. **Dado** qualquer uma dessas falhas técnicas de autenticação, **Quando** o processamento termina, **Então** nenhuma decisão é persistida, nenhum SNS é publicado e antifraude/`balances-api` não são chamados.
+
+#### US11 — Composição, contrato externo e documentação preservados (Prioridade: P2)
+
+Como mantenedor do serviço, quero que a composição e a documentação reflitam o domínio único e a autenticação no-op sem alterar o contrato externo.
+
+**Por que esta prioridade**: garante consistência entre código, configuração, documentação e testes, sem quebrar clientes Pismo.
+
+**Teste independente**: inspecionar `cmd/main.go`, docs e OpenAPI; rodar as verificações completas do repo.
+
+**Cenários de aceitação**:
+
+1. **Dado** `cmd/main.go`, **Quando** inspecionado, **Então** o caso de uso recebe o adapter no-op de autenticação (além de repositório, antifraude, `balances-api` e publisher), sem nova variável de ambiente; `.env.example`, compose e ConfigMap permanecem sem `AUTH_SERVICE_*`/`CARD_API_*`.
+2. **Dado** `api/openapi.yaml`, `README.md` e `docs/specs/platform.md`, **Quando** consultados, **Então** o contrato Pismo e as respostas externas continuam apenas com `00/05/51/94` (sem `55/03`), enquanto a spec/refinamento/domínio/testes registram `55/03`; a arquitetura documentada reflete `Authorization` única e a autenticação no-op.
+3. **Dado** o repositório após a implementação, **Quando** executados `gofmt -l .`, `go test ./...`, `go build ./...`, `go vet ./...` e `make arch-check`, **Então** todos passam; nenhum schema/migração é alterado.
+
 ## Decisões Complementares (sdd-plan)
 
 | # | Decisão | Origem |
@@ -437,6 +550,13 @@ Como operador do serviço, quero que a persistência, o evento e a documentaçã
 | DC44 | 2026-12-30 | No `event_data` de aprovação, como representar `merchant_denial_code`, que é omitido na resposta HTTP de aprovação? | Omitir o campo `merchant_denial_code` quando vazio (mesmo comportamento da resposta HTTP); `is_approved` e `response_code` permanecem presentes. |
 | DC45 | 2026-12-30 | O request Pismo tem `fields.response_code` e a decisão também tem `response_code`. Qual nome usar na coluna do request em `authorizations`? | Usar `network_response_code` para o campo do request Pismo; `response_code` fica reservada para a decisão persistida. |
 | DC46 | 2026-12-30 | Como persistir `amount_transaction`, `amount_local` e `amount_settlement`? | Persistir em `DECIMAL(18,2)` (unidades maiores com 2 casas), convertendo no domínio via `shopspring/decimal`. |
+
+### Decisões Complementares (sdd-plan — 2027-01-01)
+
+| # | Data | Pergunta | Decisão do usuário |
+|---|---|---|---|
+| DC47 | 2027-01-01 | Quais nomes de campos de domínio substituem os identificadores com "Transaction" em `Authorization`? | Nomes enxutos: `AmountTransaction`→`Amount`, `TransactionTimestamp`→`Timestamp`, `TransactionType`→`Type`, `ChipTransactionDate`→`ChipDate`, `ChipTransactionType`→`ChipType`, `ChipTransactionCurrencyCode`→`ChipCurrencyCode`, `ChipApplicationTransactionCounter`→`ChipApplicationCounter`; `Entity` permanece; nomes wire Pismo e colunas SQL permanecem inalterados. |
+| DC48 | 2027-01-01 | Onde deve ficar o adapter no-op de autenticação injetado em `cmd/main.go`? | Tipo não exportado em `cmd/main.go` implementando `ports.Authenticator` (sempre aprova), sem novo pacote; injeção fixa em `cmd/main.go` sem variável de ambiente nem flag. |
 
 ## Perguntas e Respostas do Planejamento (sdd-plan)
 
@@ -517,11 +637,11 @@ Como operador do serviço, quero que a persistência, o evento e a documentaçã
 
 | D41 | O ator principal passa a ser a Pismo, enviando o webhook Zero Balance; o contrato legado de bandeira é substituído. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 1) |
 | D42 | `POST /v1/authorizations` mantém a rota, mas o contrato é substituído pelo Pismo Zero Balance (breaking change), com resposta apenas essencial e HTTP `200` para negócio. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 1–3) |
-| D43 | Remover autenticação de PIN e `card-api`; manter antifraude e `balances-api` no fluxo interno usando os dados do payload Pismo. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 5) |
+| D43 | Remover autenticação de PIN e `card-api`; manter antifraude e `balances-api` no fluxo interno usando os dados do payload Pismo. **Alterada em 2027-01-01 (revisão Authorization única):** o serviço externo de PIN e o `card-api` continuam fora do escopo, mas a autenticação do portador volta como porta do domínio com adapter no-op fixo; ordem duplicidade → autenticação → antifraude → `balances-api`. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 5); alterada na revisão 2027-01-01 |
 | D44 | O antifraude é fictício; o `authorizer-api` envia todos os dados da request Pismo (envelope completo) ao antifraude e mantém a resposta `{approved:bool}`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 5; altera a resposta da Rodada 4 sobre contrato legado) |
 | D45 | O `id` do envelope Pismo é o `authorization_id` único; qualquer decisão anterior (aprovada ou recusada) com o mesmo `id` é duplicidade `200/94/03`, sem integrações, novo registro ou evento. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 4) |
 | D46 | Todas as decisões de negócio são persistidas em `authorizations`; apenas aprovações são publicadas no SNS (`authorization.approved`); recusas de antifraude/saldo são persistidas sem SNS. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
-| D47 | Resposta essencial: aprovação `is_approved:true,response_code:"00"` sem `merchant_denial_code`; antifraude `false/05/03`; saldo `false/51/02`; duplicidade `false/94/03`; erros `400`/`5xx` mantêm `{"error":"..."}`. Sem `mti`/`authorization_id_response`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+| D47 | Resposta essencial: aprovação `is_approved:true,response_code:"00"` sem `merchant_denial_code`; antifraude `false/05/03`; saldo `false/51/02`; duplicidade `false/94/03`; erros `400`/`5xx` mantêm `{"error":"..."}`. Sem `mti`/`authorization_id_response`. **Ampliada em 2027-01-01:** o domínio/caso de uso também define recusa de autenticação `false/55/03` (persistida sem SNS, somente com autenticador real), sem alterar o OpenAPI/README externos, que continuam com `00/05/51/94`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3); ampliada na revisão 2027-01-01 |
 | D48 | No `balances-api`, bloquear `amount_settlement` convertido para decimal com 2 casas (unidades maiores), usando `account_id` Pismo stringificado, `processing_code` do payload, `org_id`=`x-tenant`, `correlation_id` UUID e impactos `available` DEBIT/`blocked` CREDIT. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 3) |
 | D49 | O `balances-api` será adaptado em outro repositório para aceitar o `account_id` inteiro da Pismo; esta revisão registra a dependência e envia o valor stringificado. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
 | D50 | Validação segue `Req` `Y`/`N`/`C` da documentação, rejeita desconhecidos no envelope/`fields` e aceita variações equivalentes do sample nos casos contraditórios (`processing_code` `"00"` ou 6 dígitos; `entry_mode` opcional; `cardholder_postal_code`/`network_score` string ou número). | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 2 e 4) |
@@ -531,8 +651,21 @@ Como operador do serviço, quero que a persistência, o evento e a documentaçã
 | D54 | O evento SNS `authorization.approved` contém todos os campos de request Pismo, os três campos essenciais de resposta, `created_at`, `x_cid` e `x_tenant`, e é publicado somente para aprovações. | Confirmado pelo usuário (revisão 2026-12-30, Rodadas 1, 3 e 5) |
 | D55 | Critérios de aceite preliminares US1–US6 confirmados: US1–US5 prioridade P1 e US6 prioridade P2. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 5) |
 | D56 | Revisar a spec `001-autorizacao-de-transacao` existente no lugar, sem criar a spec `002`. | Confirmado pelo usuário (revisão 2026-12-30, Rodada 3) |
+| D57 | Revisão 2027-01-01: refatoração interna sem mudar o contrato externo Pismo; domínio com uma única entidade `Authorization` (ID, dados de request, `Decision` como value object e `CreatedAt`), removendo `domain.Transaction`; `Decision` e `Scalar` permanecem value objects internos. | Confirmado pelo usuário (revisão 2027-01-01, Rodadas 1 e 2) |
+| D58 | Revisão 2027-01-01: remover do domínio todos os identificadores com "Transaction" (incluindo `AmountTransaction`, `TransactionTimestamp`, `TransactionType`, `ChipTransactionDate`, `ChipTransactionType`, `ChipTransactionCurrencyCode`, `ChipApplicationTransactionCounter` e `EntityTransaction`), movendo o literal/validação `entity="transaction"` para `pismowire`; nomes wire Pismo, colunas SQL e `ports.Transaction` (transação de banco) permanecem inalterados. | Confirmado pelo usuário (revisão 2027-01-01, Rodada 4) |
+| D59 | Revisão 2027-01-01: autenticação do portador como porta do domínio/caso de uso, com adapter no-op fixo em `cmd/main.go` (sempre aprova), sem chamada externa, credencial, flag ou variável de ambiente; autenticador real fica fora do escopo. | Confirmado pelo usuário (revisão 2027-01-01, Rodadas 2 e 3) |
+| D60 | Revisão 2027-01-01: ordem do fluxo duplicidade → autenticação (no-op) → antifraude → `balances-api`; duplicidade não chama autenticação nem integrações. | Confirmado pelo usuário (revisão 2027-01-01, Rodada 2) |
+| D61 | Revisão 2027-01-01: com autenticador real, recusa de autenticação responde HTTP `200` com `is_approved:false`, `response_code:"55"`, `merchant_denial_code:"03"`, persiste a decisão sem SNS e não chama antifraude/`balances-api`; falhas técnicas da autenticação seguem `504/503/502/500` sem persistência/SNS; o no-op nunca recusa nem falha. | Confirmado pelo usuário (revisão 2027-01-01, Rodadas 2 e 3) |
+| D62 | Revisão 2027-01-01: `55/03` é documentado/testado apenas em spec/refinamento/domínio/caso de uso/testes; OpenAPI e tabelas externas de resposta de README/platform permanecem apenas com `00/05/51/94`; nenhum contrato externo muda. | Confirmado pelo usuário (revisão 2027-01-01, Rodada 3) |
+| D63 | Revisão 2027-01-01: todas as decisões vigentes do 001 (contrato Pismo e 65 campos, respostas/status, headers `x-cid`/`x-tenant`, deadline de 2s, persistência de decisões, schema, evento SNS, antifraude, `balances-api`, sem `card-api` e sem migração) são mantidas. | Confirmado pelo usuário (revisão 2027-01-01, Rodada 3) |
+| D64 | Revisão 2027-01-01: sem alteração de schema SQL, colunas, wire Pismo, OpenAPI ou variáveis de ambiente; o no-op não adiciona configuração; a renomeação de identificadores é só no domínio, com mapeamento 1:1 nos adapters. | Confirmado pelo usuário (revisão 2027-01-01, Rodadas 3 e 4) |
+| D65 | Revisão 2027-01-01: critérios de aceite confirmados na apresentação como US1–US5 (US1–US4 P1, US5 P2), registrados neste arquivo como US7–US11 para não colidir com US1–US6 vigentes. | Confirmado pelo usuário (revisão 2027-01-01, Rodada 4) |
+| D66 | Revisão 2027-01-01: manter ID/slug `001-autorizacao-de-transacao` e revisar a spec 001 existente no lugar, sem criar `002`. | Confirmado pelo usuário (revisão 2027-01-01, Rodada 2) |
+| D67 | Revisão 2027-01-01: atualizar portas, caso de uso, `pismowire`, handler HTTP, adapters de antifraude/MySQL/SNS, `cmd/main.go`, testes e documentação aplicável para `domain.Authorization` e a porta de autenticação; `internal/core` permanece puro; verificações `gofmt -l .`, `go test ./...`, `go build ./...`, `go vet ./...` e `make arch-check` devem passar. | Confirmado pelo usuário (revisão 2027-01-01, Rodadas 1 e 4) + `docs/specs/platform.md`/`AGENTS.md` |
 
 > **Revisão 2026-12-30 (webhook Zero Balance Pismo):** as decisões D1–D40 permanecem como histórico. Foram alteradas ou revogadas por esta revisão as decisões sobre o contrato legado de 20 campos, PIN, `card-api`, UUIDv5, `mti` de resposta, HTTP `201`, resposta com `authorization_id_response`/`mti`, persistência apenas de aprovadas, chave composta/UUIDv5, validação legada, schema antigo, evento SNS antigo e mapeamentos de recusa antigos. As decisões vigentes são D41–D56 e DC33–DC42.
+
+> **Revisão 2027-01-01 (domínio Authorization única e autenticação via porta/no-op):** as decisões D41–D56 e DC33–DC46 permanecem vigentes no que não foram alteradas por D57–D67; D43 e D47 receberam notas de alteração/ampliação, e as decisões complementares do planejamento são DC47–DC48. As decisões D1–D40 e DC1–DC32 permanecem como histórico. As decisões vigentes desta revisão são D57–D67 e DC47–DC48, além das vigentes anteriores preservadas.
 
 ## Perguntas e Respostas do Refinamento
 
@@ -605,8 +738,24 @@ Como operador do serviço, quero que a persistência, o evento e a documentaçã
 | Revisão Zero Balance 5 | Mapeamento do antifraude? | O serviço é fictício; recomendo passar todos os dados da request (altera a resposta da Rodada 4) |
 | Revisão Zero Balance 5 | Comportamento do `x-cid`? | Gerar UUID quando ausente, usar como correlação e devolver no header da resposta; propagar o recebido |
 | Revisão Zero Balance 5 | Critérios de aceite preliminares? | Confirmar US1–US6 (US1–US5 P1, US6 P2) |
+| Revisão Authorization única 1 | Qual é o escopo esperado da história? | Refatoração interna sem mudar o contrato externo atual |
+| Revisão Authorization única 1 | Como representar a única entidade do domínio? | `Authorization` única com todos os dados (remover `Transaction`; `Authorization` contém dados da requisição, `Decision` como value object interno e `CreatedAt`) |
+| Revisão Authorization única 1 | O que “autenticação” significa no fluxo? | Reintroduzir autenticação do portador |
+| Revisão Authorization única 1 | Qual a abrangência técnica? | Ajustar todo o código afetado |
+| Revisão Authorization única 2 | Como reintroduzir autenticação do portador sem credencial no contrato Pismo atual? | Só modelar etapa/porta no domínio; adapter no-op nesta história |
+| Revisão Authorization única 2 | Qual o comportamento externo/persistência de uma recusa de autenticação? | HTTP `200` com `55/03`, decisão persistida sem SNS |
+| Revisão Authorization única 2 | Qual a ordem das etapas? | Duplicidade → autenticação → antifraude → `balances-api` |
+| Revisão Authorization única 2 | Onde registrar o refinamento? | Revisar o 001 no lugar |
+| Revisão Authorization única 3 | Manter as decisões vigentes do 001? | Manter todas (contrato Pismo, 65 campos, respostas, headers, deadline, persistência, schema, SNS, antifraude, balances, sem card-api e sem migração) |
+| Revisão Authorization única 3 | Onde documentar `55/03`? | Spec/domínio/testes; OpenAPI e tabelas externas de README/platform continuam apenas com `00/05/51/94` |
+| Revisão Authorization única 3 | Como tratar falhas técnicas da autenticação? | Seguir o mapeamento atual de falhas (`504/503/502/500`, sem persistência/SNS) |
+| Revisão Authorization única 3 | Como ligar o adapter no-op? | No-op fixo em `cmd/main.go`, sem nova variável de ambiente/flag |
+| Revisão Authorization única 4 | Qual o alcance da remoção do termo `Transaction` no domínio? | Remover também os nomes de campos com "Transaction" (e mover `EntityTransaction`/literal `entity="transaction"` para `pismowire`); `ports.Transaction` permanece como transação de banco |
+| Revisão Authorization única 4 | Os critérios de aceite preliminares US1–US5 estão confirmados? | Confirmados (US1–US4 P1, US5 P2); registrados no arquivo como US7–US11 para não colidir com US1–US6 vigentes |
 
 > **Revisão 2026-12-30 (webhook Zero Balance Pismo):** as linhas anteriores permanecem como histórico das rodadas originais, MTI e UUIDv5/MTI. As decisões vigentes desta revisão estão em D41–D56, DC33–DC42 e nas linhas "Revisão Zero Balance" acima.
+
+> **Revisão 2027-01-01 (domínio Authorization única e autenticação via porta/no-op):** as linhas "Revisão Authorization única" acima registram esta revisão; as decisões vigentes correspondentes são D57–D67. Os cenários apresentados como US1–US5 foram registrados como US7–US11 para não colidir com os critérios US1–US6 da revisão Pismo.
 
 ### Perguntas e Respostas do Planejamento (sdd-plan — 2026-12-30)
 
@@ -619,30 +768,38 @@ Como operador do serviço, quero que a persistência, o evento e a documentaçã
 
 ## Premissas e Dependências
 
-- A história original está preservada em `docs/stories/001-autorizacao-de-transacao.md`; esta revisão de 2026-12-30 atualiza a mesma spec `001-autorizacao-de-transacao` no lugar, sem criar `002`.
+- A história original está preservada em `docs/stories/001-autorizacao-de-transacao.md`; a revisão de 2026-12-30 e esta revisão de 2027-01-01 mantêm a mesma spec `001-autorizacao-de-transacao` no lugar, sem criar `002`.
 - A documentação de referência é a seção **Zero balance validations webhook** da Pismo em `https://developers.pismo.io/pismo-docs/docs/client-webhooks-for-card-transaction-authorization` e o sample básico informado pelo usuário; campos de request e regras `Y`/`N`/`C` vêm dessa documentação.
 - O serviço de antifraude é fictício/ainda não existe no portfólio; o contrato desta revisão envia todos os dados da request Pismo ao endpoint existente `POST {ANTIFRAUD_URL}/v1/fraud-evaluations` e espera `{approved: bool}`, sendo mockado nos testes.
 - O `balances-api` existe e mantém o contrato `POST /v1/balances/accounts/entries`; a adaptação para aceitar o `account_id` inteiro da Pismo como string é dependência externa em outro repositório, conforme confirmado pelo usuário.
-- O MySQL, o SNS (`authorizer-api-sns-topic`) e o gateway de auth (`x-tenant`/`x-caller`) já fazem parte da plataforma (`docs/specs/platform.md`); o projeto segue `docs/specs/constitution.md` (hexagonal, observabilidade, efeitos colaterais ordenados, `shopspring/decimal`).
-- O deadline total de 2 segundos, os timeouts configuráveis por chamada, o limite de corpo de 1 MiB e o padrão de erros `{"error":"..."}` foram preservados das decisões anteriores da spec 001; a revisão altera apenas o que foi confirmado nas rodadas de 2026-12-30.
-- Não há ferramenta de migração no projeto: o schema é substituído em `scripts/sql/init.sql` e o ConfigMap de schema em `scripts/k8s/`, se existir, deve ser alinhado; um volume MySQL local antigo precisa ser recriado.
+- O MySQL, o SNS (`authorizer-api-sns-topic`) e o gateway de auth (`x-tenant`/`x-caller`) já fazem parte da plataforma (`docs/specs/platform.md`); o projeto segue os princípios de arquitetura hexagonal, observabilidade, efeitos colaterais ordenados e `shopspring/decimal` registrados em `AGENTS.md` e `docs/specs/platform.md`.
+- O deadline total de 2 segundos, os timeouts configuráveis por chamada, o limite de corpo de 1 MiB e o padrão de erros `{"error":"..."}` foram preservados das decisões anteriores da spec 001.
+- **Revisão 2027-01-01**: o contrato Pismo Zero Balance e todas as decisões vigentes do 001 são preservados; a autenticação do portador é apenas uma porta do domínio com adapter no-op fixo (sem chamada externa, credencial, flag ou variável de ambiente), e o comportamento `55/03`/falhas técnicas fica definido para um autenticador real fora do escopo atual.
+- **Revisão 2027-01-01**: a renomeação para eliminar "Transaction" é interna ao domínio; os nomes wire Pismo, as colunas SQL, o schema e o mapeamento em `pismowire`/MySQL permanecem inalterados. `ports.Transaction` permanece como interface de transação de banco, distinta da removida entidade `domain.Transaction`.
+- Não há ferramenta de migração no projeto: o schema é substituído em `scripts/sql/init.sql` e o ConfigMap de schema em `scripts/k8s/`, se existir, deve ser alinhado; um volume MySQL local antigo precisa ser recriado. Esta revisão não altera schema nem exige recriação adicional.
 
 ## Pendências em Aberto
 
-Nenhuma pendência bloqueante de requisitos. Há uma dependência externa registrada: o `balances-api` precisa aceitar o `account_id` Pismo inteiro como string em mudança separada em outro repositório; o `plan.md` documenta o contrato esperado dessa chamada e não bloqueia a especificação do `authorizer-api`. As decisões históricas D1–D40 e DC1–DC32 permanecem no arquivo como rastro; as decisões vigentes desta revisão são D41–D56, DC33–DC42 e as decisões complementares do planejamento DC43–DC46.
+Nenhuma pendência bloqueante de requisitos. Permanecem registradas como dependências/limites: o `balances-api` precisa aceitar o `account_id` Pismo inteiro como string em mudança separada em outro repositório; o autenticador real do portador (credenciais/serviço externo) está fora do escopo desta revisão e exigirá refinamento próprio, enquanto a porta, o no-op, o comportamento `55/03` e o mapeamento de falhas já ficam definidos. As decisões históricas D1–D40 e DC1–DC32 permanecem no arquivo como rastro; as decisões vigentes são D41–D67 e DC33–DC48 (com as notas de alteração em D43 e D47).
 
 ## Referências
 
-- `docs/specs/constitution.md`
 - `docs/specs/platform.md`
-- `docs/stories/001-autorizacao-de-transacao.md`
-- `docs/specs/001-autorizacao-de-transacao/spec.md`, `plan.md`, `tasks.md` (spec 001 existente a ser revisada pelo `sdd-plan`)
+- `AGENTS.md`, `README.md`
+- `docs/specs/001-autorizacao-de-transacao/spec.md`, `plan.md`, `tasks.md` (spec 001 revisada pelo `sdd-plan` em 2027-01-01)
+- `internal/core/authorizer/domain/authorization.go`, `internal/core/authorizer/domain/errors.go`
+- `internal/core/authorizer/application/authorize.go`
+- `internal/core/authorizer/ports/inbound.go`, `internal/core/authorizer/ports/outbound.go`
+- `internal/adapters/pismowire/request.go`
+- `internal/adapters/inbound/http/server/authorization.go`
+- `internal/adapters/outbound/http/antifraud/client.go`, `internal/adapters/outbound/mysql/authorization_repository.go`, `internal/adapters/outbound/sns/publisher.go`
+- `cmd/main.go`
 - `https://developers.pismo.io/pismo-docs/docs/client-webhooks-for-card-transaction-authorization` — seção **Zero balance validations webhook**
-- `AGENTS.md`, `README.md`, `api/openapi.yaml`, `scripts/sql/init.sql`, `scripts/docker/mockserver/expectations.json`
+- `api/openapi.yaml`, `scripts/sql/init.sql`, `scripts/docker/mockserver/expectations.json`
 - `../balances-api/api/openapi.yaml` (contrato atual do `balances-api`, dependência externa do `account_id` Pismo)
 
 ## Próximo Passo
 
-Executar a skill `sdd-plan` com entrada `docs/plan/001-autorizacao-de-transacao/refinement.md` para revisar `docs/specs/001-autorizacao-de-transacao/{spec.md,plan.md,tasks.md}` com o contrato do webhook Zero Balance Pismo (revisão de 2026-12-30). Não executar `sdd-implement` automaticamente.
+Planejamento concluído em 2027-01-01: `docs/specs/001-autorizacao-de-transacao/{spec.md,plan.md,tasks.md}` foram revisados incorporando a revisão de 2027-01-01 (entidade única `Authorization`, remoção dos identificadores "Transaction" no domínio, porta de autenticação com adapter no-op, ordem duplicidade → autenticação → antifraude → balances e comportamento `55/03` restrito à spec/domínio/testes). Próximo passo: executar a skill `sdd-implement` apontando para `docs/specs/001-autorizacao-de-transacao/`. Não executar `sdd-implement` automaticamente.
 
 > Este arquivo permanece em `docs/plan/001-autorizacao-de-transacao/refinement.md` até a conclusão do `sdd-implement`; a exclusão só acontece após a implementação, mediante solicitação/confirmação do usuário.

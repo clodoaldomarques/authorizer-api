@@ -20,10 +20,17 @@ type RequestMetadata struct {
 	Tenant string
 }
 
-// FraudEvaluator evaluates transaction risk at the antifraud service, sending
-// the complete Pismo request envelope.
+// Authenticator performs cardholder authentication. The concrete adapter is
+// injected in cmd/main.go.
+type Authenticator interface {
+	Authenticate(ctx context.Context, auth domain.Authorization, meta RequestMetadata) (bool, error)
+}
+
+// FraudEvaluator evaluates authorization risk at the antifraud service. The
+// adapter is responsible for mapping the canonical authorization to the
+// antifraud wire contract.
 type FraudEvaluator interface {
-	EvaluateFraud(ctx context.Context, req domain.PismoRequest, meta RequestMetadata) (bool, error)
+	EvaluateFraud(ctx context.Context, auth domain.Authorization, meta RequestMetadata) (bool, error)
 }
 
 // BalanceBlockRequest carries the data needed to block the transaction amount

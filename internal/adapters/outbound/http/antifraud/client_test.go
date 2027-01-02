@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/clodoaldomarques/authorizer-api/internal/adapters/pismowire"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/ports"
 	"github.com/stretchr/testify/assert"
@@ -43,12 +44,11 @@ const sampleRequestJSON = `{
   }
 }`
 
-func sampleRequest(t *testing.T) domain.PismoRequest {
+func sampleRequest(t *testing.T) domain.Authorization {
 	t.Helper()
-	var req domain.PismoRequest
-	require.NoError(t, json.Unmarshal([]byte(sampleRequestJSON), &req))
-	require.NoError(t, req.Validate())
-	return req
+	auth, err := pismowire.DecodeAndValidate([]byte(sampleRequestJSON))
+	require.NoError(t, err)
+	return auth
 }
 
 var sampleMeta = ports.RequestMetadata{CID: "cid-2", Tenant: "TN-12345678"}

@@ -1,119 +1,131 @@
-# Tarefas: `github.com/clodoaldomarques/authorizer-api` — Autorização de Transação (Webhook Zero Balance Pismo)
+# Tarefas: `github.com/clodoaldomarques/authorizer-api` — Autorização de Transação (Webhook Zero Balance Pismo — revisão domínio `Authorization` única + autenticação porta/no-op)
 
 **Repo**: `github.com/clodoaldomarques/authorizer-api`
 
 **Branch**: `001-autorizacao-de-transacao`
 
-**Entrada**: [spec.md](spec.md) e [plan.md](plan.md) deste diretório; `docs/plan/001-autorizacao-de-transacao/refinement.md`, `docs/specs/constitution.md`, `docs/specs/platform.md` e código atual.
+**Entrada**: [spec.md](spec.md) e [plan.md](plan.md) deste diretório; `docs/plan/001-autorizacao-de-transacao/refinement.md` (revisão 2027-01-01), `docs/specs/constitution.md`, `docs/specs/platform.md` e código atual.
 
-**Convenção**: caixa vazia = a fazer; caixa marcada com `x` = concluído **no código e verificado**. Cada checkpoint exige `go test ./...`, `go build ./...` e `go vet ./...` verdes (e `make arch-check` quando existir). Na Fase 1 a compilação completa só fica verde ao final da fase, pois a substituição de contrato/portas é breaking; até o checkpoint, validar os pacotes já atualizados.
+**Convenção**: caixa vazia `[ ]` = a fazer; caixa marcada com `x` = concluído **no código e verificado**. Cada checkpoint exige `go test ./...`, `go build ./...` e `go vet ./...` verdes (e `make arch-check` quando existir). Na Fase 1 o core fica verde, mas a compilação completa do repo só volta ao final da Fase 2, pois a troca `domain.Transaction` → `domain.Authorization` é breaking entre core e adapters; até lá, validar os pacotes já atualizados. O contrato externo Pismo, o schema SQL, o OpenAPI, os mocks e a configuração de ambiente **não** mudam nesta revisão.
 
 ## Fase 0: Baseline
 
 - [x] T001 Rodar `gofmt -l .`, `go test ./...`, `go build ./...`, `go vet ./...` e `make arch-check` antes de qualquer alteração
-- [x] T002 [P] Conferir `docs/plan/001-autorizacao-de-transacao/refinement.md`, `docs/specs/001-autorizacao-de-transacao/{spec.md,plan.md}`, `api/openapi.yaml`, `scripts/sql/init.sql`, `scripts/k8s/configmap.yaml`, `scripts/docker/mockserver/expectations.json`, `.env.example`, `docker-compose.yaml`, `README.md`, `AGENTS.md` e `docs/specs/platform.md` como pontos de atualização
+- [x] T002 [P] Conferir o estado atual de `docs/plan/001-autorizacao-de-transacao/refinement.md`, `docs/specs/001-autorizacao-de-transacao/{spec.md,plan.md}`, `internal/core/authorizer/{domain,ports,application}`, `internal/adapters/{pismowire,inbound/http/server,outbound/http/antifraud,outbound/http/balancesapi,outbound/mysql,outbound/sns}`, `cmd/main.go`, `README.md`, `AGENTS.md` e `docs/specs/platform.md`; confirmar que `api/openapi.yaml`, `scripts/sql/init.sql`, `scripts/docker/mockserver/expectations.json`, `.env.example`, `docker-compose.yaml` e `scripts/k8s/configmap.yaml` permanecem inalterados nesta revisão
 
-**Checkpoint**: suíte, build, vet e `make arch-check` verdes no estado inicial.
-
----
-
-## Fase 1: Implementação do contrato Pismo (código e testes)
-
-- [x] T003 [US1][US6] Reescrever `internal/core/authorizer/domain/authorization.go` com os tipos do envelope Pismo (`id`, `entity`, `fields`, `card_metadata`), `PismoFields` com os 65 campos, valores monetários em `shopspring/decimal`, `card_metadata`/objetos/listas em `json.RawMessage`, constantes de decisão (`00`, `05/03`, `51/02`, `94/03`) e helpers de decisão; remover UUIDv5, `ResponseMTI`, `AuthorizationIDResponse`, PIN e `MaskPAN`
-- [x] T004 [US1] Implementar no domínio (`internal/core/authorizer/domain/authorization.go`) a validação do envelope/`fields`/`card_metadata`: `entity="transaction"`, regras `Y`/`N`/`C`, `original_network_data` objeto obrigatório, `processing_code` `"00"`/6 dígitos, `entry_mode` opcional, `transaction_timestamp` com `T` ou espaço sem TZ (DC43), `cardholder_postal_code`/`cardholder_street_number`/`network_score` string ou número, blocos condicionais de `account_name_request` (`Y`/`I`) e rejeição de campos desconhecidos no envelope/`fields` com `ValidationError`
-- [x] T005 [US1][US2][US3][US4] Reescrever `internal/core/authorizer/domain/authorization_test.go` cobrindo o sample Pismo, variações conhecidas, todos os campos `Y`, `N`/`C` opcionais, campos desconhecidos, `card_metadata` livre/condicional, tipos inválidos, `decimal` e regras de decisão; remover testes legados de UUIDv5/MTI/PIN
-- [x] T006 [US1][US2] Atualizar `internal/core/authorizer/domain/errors.go` mantendo os sentinelas de validação/duplicidade/saldo/dependência/interno e removendo `ErrCardNotFound` e resíduos de PIN
-- [x] T007 [US2][US3][US4] Atualizar `internal/core/authorizer/ports/inbound.go` e `internal/core/authorizer/ports/outbound.go`: `AuthorizeInput` com envelope Pismo + `XCID`/`XTenant`; `AuthorizeResult` essencial (`IsApproved`, `ResponseCode`, `MerchantDenialCode`); remover `PinAuthenticator` e `CardAccountLookup`; `FraudEvaluator` recebe o envelope completo; `BalanceBlockRequest` com `AccountID` string, `ProcessingCode`, `OrgID`, `Amount`; manter `AuthorizationRepository`, `Transaction`, `EventPublisher` e `HealthChecker`
-- [x] T008 [US2][US6] Atualizar `internal/adapters/outbound/mysql/authorization_repository.go` para inserir `authorization_id` (id Pismo), `entity`, colunas explícitas dos 65 campos, colunas JSON, decisão (`is_approved`, `response_code`, `merchant_denial_code`) e `created_at`; manter `ExistsByAuthorizationID`, `RunInTransaction` com rollback e mapeamento `1062 -> domain.ErrDuplicate`
-- [x] T009 [US6] Atualizar `internal/adapters/outbound/mysql/authorization_repository_test.go` cobrindo insert completo, JSONs/`card_metadata`, `network_response_code`, `merchant_denial_code` nulo na aprovação, `1062`, commit e rollback
-- [x] T010 [US6] Substituir a tabela `authorizations` em `scripts/sql/init.sql` pelo schema Pismo completo: `id` PK, `authorization_id VARCHAR(255) NOT NULL` com `UNIQUE KEY uq_authorizations_authorization_id`, `entity`, colunas explícitas dos 65 campos (com `network_response_code` e `DECIMAL(18,2)`), colunas JSON, `is_approved BOOLEAN NOT NULL`, `response_code CHAR(2) NOT NULL`, `merchant_denial_code CHAR(2) NULL`, `created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)`, sem colunas legadas
-- [x] T011 [US2][US3] Atualizar `internal/adapters/outbound/http/antifraud/client.go` para enviar `POST /v1/fraud-evaluations` com o envelope Pismo completo `{id, entity, fields, card_metadata}` e headers `x-cid`/`x-tenant`, aceitando somente HTTP `200` `{approved: bool}`; atualizar `internal/adapters/outbound/http/antifraud/client_test.go`
-- [x] T012 [US2][US3] Atualizar `internal/adapters/outbound/http/balancesapi/client.go` e `client_test.go` para o contrato Pismo: `correlation_id` UUID, `processing_code` do payload, `account_id` inteiro Pismo convertido para string, `org_id=x-tenant`, impactos `available` DEBIT (`consider_available_balance`) e `blocked` CREDIT de `amount_settlement` em decimal com 2 casas, `400 ERR0003`/`insuficient balance -> ErrInsufficientBalance`
-- [x] T013 [US2][US3][US4][US5] Reescrever `internal/core/authorizer/application/authorize.go`: validar; checar duplicidade por `id` Pismo; chamar antifraude com envelope completo; persistir recusa `05/03` sem SNS; chamar `balances-api`; persistir recusa `51/02` sem SNS; na aprovação inserir `true/00` e publicar `authorization.approved` na mesma transação com commit após o SNS; mapear `1062 -> 94/03`; aplicar deadline de 2s e classificação de falhas técnicas sem persistir/publicar
-- [x] T014 [US2][US3][US4][US5] Reescrever `internal/core/authorizer/application/authorize_test.go` cobrindo US1–US5/SC-001–SC-006: ordem antifraude → `balances-api`, ausência de PIN/`card-api`, aprovação persistida + SNS, recusas persistidas sem SNS, duplicidade prévia/`1062`, rollback em falha SNS, validação/falhas técnicas sem persistência/SNS e deadline
-- [x] T015 [US2][US3][US4] Atualizar `internal/adapters/outbound/sns/publisher.go` para `event_type="authorization.approved"` com `event_data` contendo o envelope Pismo completo, `is_approved`, `response_code`, `merchant_denial_code` omitido quando vazio (DC44), `created_at`, `x_cid` e `x_tenant`, sem logar payload; atualizar `internal/adapters/outbound/sns/publisher_test.go`
-- [x] T016 [US1][US2][US3][US4][US5] Atualizar `internal/adapters/inbound/http/server/authorization.go`: bind do envelope Pismo com limite de 1 MiB e `DisallowUnknownFields` no envelope/`fields` (`card_metadata` livre), deadline total de 2s, resolução/geração de `x-cid` com devolução no header em todas as respostas, resposta HTTP `200` apenas com `is_approved`/`response_code`/`merchant_denial_code` (omitido na aprovação), erros `400`/`504`/`503`/`502`/`500` com `{"error":"..."}` e rejeição do payload legado
-- [x] T017 [US1][US2][US3][US4][US5] Reescrever `internal/adapters/inbound/http/server/authorization_test.go` cobrindo sample/variações, campos `Y` ausentes, desconhecidos, `card_metadata` condicional, payload legado `400`, respostas `200` de aprovação/recusas/duplicidade, erros `400/5xx`, `x-cid` recebido/gerado em sucesso e erro e ausência de `mti`/`authorization_id`/`authorization_id_response`
-- [x] T018 [US2][US5] Atualizar `internal/adapters/inbound/http/server/server.go` (comentários de logger sem body/dados sensíveis, mantendo middlewares, `auth`, `/health/live`, `/health/ready` e `POST /v1/authorizations`) e ajustar `server_test.go` se necessário
-- [x] T019 [US2][US5] Revisar `internal/adapters/outbound/http/httpx/httpx.go` e testes dos clientes para garantir propagação de `x-cid`/`x-tenant`, timeouts subordinados ao deadline, classificação `timeout`/`indisponível`/`resposta inválida` e ausência de log de body
-- [x] T020 [US2][US6] Atualizar `config/config.go` e `config/config_test.go` removendo `AuthServiceURL`/`AuthServiceTimeout`/`CardAPIURL`/`CardAPITimeout` e opções/accessors correspondentes; manter `ANTIFRAUD_*`, `BALANCES_API_*`, MySQL, AWS/SNS e defaults `500ms`
-- [x] T021 [US2][US5] Atualizar `cmd/main.go` removendo imports/wiring de `pinauth` e `cardapi`, ajustando `application.NewAuthorizeUseCase(repo, fraud, balance, publisher)`, mantendo MySQL, SNS, `healthCheckers` e graceful shutdown; remover os diretórios `internal/adapters/outbound/http/pinauth/` e `internal/adapters/outbound/http/cardapi/` (incluindo testes)
-
-**Checkpoint**: `gofmt -l .`, `go test ./...`, `go build ./...`, `go vet ./...` e `make arch-check` verdes; busca em `cmd/`, `config/` e `internal/` sem referências funcionais a `AUTH_SERVICE`, `CARD_API`, `pinauth`, `cardapi`, `/v1/pin-authentication`, `/v1/cards/lookup`, `UUIDv5`, `ResponseMTI` ou `authorization_id_response`.
+**Checkpoint**: suíte, build, vet, formatação e `make arch-check` verdes no estado inicial.
 
 ---
 
-## Fase 2: Contrato, infraestrutura e documentação
+## Fase 1: Domínio, portas e caso de uso (core)
 
-- [x] T022 [US6] Reescrever `api/openapi.yaml` para o contrato Pismo Zero Balance: envelope `{id, entity, fields, card_metadata}`, os 65 campos de `fields`, regras `Y`/`N`/`C` e variações, respostas `200` essenciais (`00`, `05/03`, `51/02`, `94/03`), erros `400`/`5xx`, header `x-cid`, remoção do contrato legado/PIN/`card-api`
-- [x] T023 [P][US6] Atualizar `scripts/docker/mockserver/expectations.json`: remover expectativas `/v1/pin-authentication` e `/v1/cards/lookup`; ajustar `/v1/fraud-evaluations` para aceitar o envelope Pismo e responder `{approved: bool}`; ajustar `/v1/balances/accounts/entries` ao contrato Pismo (`account_id` string, `amount_settlement` decimal)
-- [x] T024 [P][US6] Atualizar `.env.example` e `docker-compose.yaml` removendo `AUTH_SERVICE_URL`/`AUTH_SERVICE_TIMEOUT` e `CARD_API_URL`/`CARD_API_TIMEOUT`, mantendo `ANTIFRAUD_*`, `BALANCES_API_*`, timeouts e demais variáveis
-- [x] T025 [P][US6] Atualizar `scripts/k8s/configmap.yaml` removendo `AUTH_SERVICE_URL`/`AUTH_SERVICE_TIMEOUT` e `CARD_API_URL`/`CARD_API_TIMEOUT`; conferir manifests de `scripts/k8s/` sem referências a PIN/`card-api` (não há ConfigMap de schema)
-- [x] T026 [P][US6] Atualizar `README.md` com o novo contrato Pismo, fluxo antifraude → `balances-api` → MySQL → SNS, schema, resposta essencial, `x-cid`, evento, remoção de PIN/`card-api`, dependência externa do `balances-api`, breaking change e necessidade de recriar volume MySQL local
-- [x] T027 [P][US6] Atualizar `AGENTS.md` com wiring sem `pinauth`/`cardapi`, schema Pismo, evento SNS, integrações antifraude/`balances-api`, regras de validação/decisão e remoção de PIN/`card-api`
-- [x] T028 [P][US6] Atualizar `docs/specs/platform.md` com stack/configuração sem `AUTH_SERVICE_*`/`CARD_API_*`, schema Pismo completo, integrações, evento SNS, resposta HTTP/`x-cid` e verificação (recriar o arquivo se estiver ausente no worktree)
+- [x] T003 [US7][US8][US9] Reescrever `internal/core/authorizer/domain/authorization.go`: entidade única `Authorization` com `ID`, `Entity`, dados de request com nomes enxutos DC47 (`AmountTransaction`→`Amount`, `TransactionTimestamp`→`Timestamp`, `TransactionType`→`Type`, `ChipTransactionDate`→`ChipDate`, `ChipTransactionType`→`ChipType`, `ChipTransactionCurrencyCode`→`ChipCurrencyCode`, `ChipApplicationTransactionCounter`→`ChipApplicationCounter`), `CardMetadata`, `Decision` e `CreatedAt`; manter `Scalar`/`Decision` como value objects; remover `Transaction` e `EntityTransaction`; fazer `AuthorizationID()` retornar `ID`; incluir constante de domínio para `55` e helper de decisão de recusa de autenticação (`55/03`), mantendo `00`, `05/03`, `51/02` e `94/03`
+- [x] T004 [US7][US9] Atualizar `internal/core/authorizer/domain/authorization_test.go` para a entidade única `Authorization` (`AuthorizationID`, decisões incluindo `55/03`, `Decimal`/`Scalar`, ausência de `Transaction` e de identificadores com "Transaction") e revisar `internal/core/authorizer/domain/errors.go` mantendo os sentinelas existentes (`ErrDuplicate`, `ErrInsufficientBalance`, `ErrDependencyTimeout`, `ErrDependencyUnavailable`, `ErrInvalidDependencyResponse`, `ErrInternal`) sem novos sentinelas desnecessários
+- [x] T005 [US8][US9][US10] Atualizar `internal/core/authorizer/ports/inbound.go` e `internal/core/authorizer/ports/outbound.go`: `AuthorizeInput{Authorization domain.Authorization, XCID, XTenant}`; `FraudEvaluator` recebe `domain.Authorization`; nova porta de saída `Authenticator(ctx, domain.Authorization, RequestMetadata) (bool, error)`; repositório/`Transaction.Insert`/`EventPublisher` recebem `domain.Authorization`; manter `BalanceBlocker`, `RequestMetadata`, `HealthChecker` e `ports.Transaction` como transação de banco
+- [x] T006 [US8][US9][US10] Atualizar `internal/core/authorizer/application/authorize.go`: usar `input.Authorization`; executar duplicidade → autenticação → antifraude → `balances-api` → persistência/SNS; criar span próprio da autenticação; duplicidade retorna `94/03` sem chamar `Authenticator`/antifraude/`balances-api`; recusa de autenticação (`approved=false`) persiste decisão `55/03` sem SNS e sem chamar antifraude/`balances-api`; falha técnica da autenticação classifica `504`/`503`/`502`/`500` sem persistir/publicar; atualizar `NewAuthorizeUseCase(repo, authenticator, fraud, balance, publisher)`, helpers de `account_id`/`amount_settlement`/atributos de span/log para `domain.Authorization` e preservar aprovação+SNS transacional, rollback, `1062` e deadline de 2s
+- [x] T007 [US7][US8][US9][US10][US11] Atualizar `internal/core/authorizer/application/authorize_test.go`: usar `domain.Authorization` e fake `Authenticator`; cobrir ordem duplicidade → autenticação → antifraude → `balances-api` → persistência/SNS, duplicidade sem autenticação/integrações, aprovação/recusas `05/03` e `51/02` preservadas, recusa de autenticação `55/03` persistida sem SNS/antifraude/`balances-api`, falhas técnicas da autenticação (`504`/`503`/`502`/`500`) sem persistência/SNS, rollback SNS e deadline, sem depender de serviços externos
 
-**Checkpoint**: `go test ./...`, `go build ./...`, `go vet ./...`, `make arch-check` e `docker compose config >/dev/null` verdes; OpenAPI, MockServer, Compose, K8s e documentação refletem o contrato Pismo e a remoção de PIN/`card-api`.
+**Checkpoint**: `go test ./internal/core/authorizer/...` e `make arch-check` verdes; `internal/core` sem `domain.Transaction`, `EntityTransaction` ou identificadores de domínio com "Transaction" e sem JSON/`pismowire`/validação de payload.
 
 ---
 
-## Fase 3: Fechamento
+## Fase 2: Adaptadores, `pismowire`, composição e testes
 
-- [x] T029 Rodar `go mod tidy` somente se necessário e revisar `git diff go.mod go.sum` para confirmar que nenhuma dependência nova foi adicionada
-- [x] T030 Rodar `gofmt -l .`, `go test ./...`, `go build ./...`, `go vet ./...`, `make arch-check` e `docker compose config >/dev/null` na raiz do repo
-- [x] T031 Revisar `SC-001`–`SC-012` da spec e confirmar comportamentos existentes fora do escopo inalterados (health, auth, observabilidade, graceful shutdown)
-- [x] T032 [P] Buscar referências residuais em `cmd/`, `config/`, `internal/`, `scripts/`, `api/`, `README.md`, `AGENTS.md` e `docs/specs/platform.md` por `AUTH_SERVICE`, `CARD_API`, `pin-authentication`, `cards/lookup`, `pinauth`, `cardapi`, `UUIDv5`, `ResponseMTI`, `authorization_id_response`, `DuplicateKey`, `uq_authorizations_duplicate` e descrições legadas, corrigindo o que for funcional
-- [x] T033 [US6] Atualizar `docs/specs/README.md` com o status da `001-autorizacao-de-transacao` para implementada/verificada e a data, somente após T030 verde
-- [x] T034 Revisar `git diff --name-only` e confirmar que as alterações se restringem ao escopo previsto neste plano/spec e que nenhum arquivo fora do escopo foi modificado
+- [x] T008 [US7][US11] Atualizar `internal/adapters/pismowire/request.go` e `internal/adapters/pismowire/request_test.go`: manter DTOs, tags JSON, decode estrito e validação Pismo inalterados; mover o literal/validação `entity="transaction"` para `pismowire`; fazer `DecodeAndValidate`/`ToDomain` retornarem/montarem `domain.Authorization` e `FromDomain` receber `domain.Authorization`, mapeando 1:1 os nomes enxutos DC47 para os campos wire (`amount_transaction`, `transaction_timestamp`, `transaction_type`, `chip_transaction_*`, `chip_application_transaction_counter`); atualizar testes de mapeamento/sample/variações
+- [x] T009 [US8][US11] Atualizar `internal/adapters/inbound/http/server/authorization.go` e `authorization_test.go`: `bindAuthorization` retorna `domain.Authorization` via `pismowire.DecodeAndValidate`; manter contrato Pismo, limite 1 MiB, `x-cid`, deadline, respostas `200` essenciais e erros `400`/`5xx` inalterados; revisar `internal/adapters/inbound/http/server/server.go`/`server_test.go` apenas se necessário
+- [x] T010 [US8][US9] Atualizar `internal/adapters/outbound/http/antifraud/client.go` e `client_test.go` para `EvaluateFraud` receber `domain.Authorization` e enviar o envelope Pismo completo via `pismowire.FromDomain`, mantendo URL/headers/timeout/resposta `{approved: bool}` e classificação de falhas
+- [x] T011 [US11] Revisar `internal/adapters/outbound/http/balancesapi/client.go` e `client_test.go` (e `internal/adapters/outbound/http/httpx` se necessário) para confirmar que o contrato permanece inalterado (`account_id` string, `processing_code`, `amount_settlement` 2 casas, `org_id=x-tenant`, `400 ERR0003 -> ErrInsufficientBalance`) e que os testes seguem verdes
+- [x] T012 [US11] Atualizar `internal/adapters/outbound/mysql/authorization_repository.go` e `authorization_repository_test.go` para `auth.ID` e os campos renomeados (DC47), mantendo mapeamento 1:1 para as MESMAS colunas SQL (incluindo `amount_transaction`, `transaction_timestamp`, `transaction_type`, `chip_transaction_*`, `chip_application_transaction_counter`, `network_response_code`, JSONs e decisão `55/03`), sem alterar `scripts/sql/init.sql`; preservar `ExistsByAuthorizationID`, `1062 -> domain.ErrDuplicate`, commit e rollback
+- [x] T013 [US11] Atualizar `internal/adapters/outbound/sns/publisher.go` e `publisher_test.go` para receber `domain.Authorization` e usar `pismowire.FromDomain`, preservando `event_type="authorization.approved"`, `event_data` completo, omissão de `merchant_denial_code` vazio e ausência de log do payload
+- [x] T014 [US8][US9][US11] Atualizar `cmd/main.go`: definir tipo não exportado no-op implementando `ports.Authenticator` (sempre `true, nil`, sem chamada externa, credencial, flag ou variável de ambiente) e injetá-lo em `application.NewAuthorizeUseCase(repo, authenticator, fraud, balance, publisher)`; criar `cmd/main_test.go` testando o no-op; manter MySQL, SNS, `healthCheckers` e graceful shutdown sem novas variáveis de ambiente
+- [x] T015 [US11] Atualizar os testes restantes que referenciem `domain.Transaction`/`Domain.Authorization` antigos (ex.: `server_test.go`, `balancesapi`/`antifraud`/`pismowire` conforme necessário) e rodar `go test ./...` para restabelecer a compilação completa
 
-**Checkpoint**: todos os comandos de verificação verdes, `SC-001`–`SC-012` revisados, documentação/status atualizados e diff revisado.
+**Checkpoint**: `gofmt -l .`, `go test ./...`, `go build ./...`, `go vet ./...` e `make arch-check` verdes; busca em `cmd/`, `config/` e `internal/` sem `domain.Transaction`, `EntityTransaction` ou identificadores de domínio com "Transaction" (exceções apenas em nomes wire/SQL e `ports.Transaction`); sem `AUTH_SERVICE_*`/`CARD_API_*`.
+
+---
+
+## Fase 3: Documentação de arquitetura e contrato preservado
+
+- [x] T016 [US11] Atualizar `README.md` para refletir a entidade única `Authorization`, a porta `Authenticator`/adapter no-op fixo em `cmd/main.go` e a ordem duplicidade → autenticação (no-op) → antifraude → `balances-api` → MySQL → SNS, mantendo o contrato Pismo e as respostas externas apenas com `00/05/51/94` (sem `55/03` nas tabelas externas) e sem mudança de schema/configuração
+- [x] T017 [P][US11] Atualizar `AGENTS.md` para refletir o wiring com authenticator no-op em `cmd/main.go`, o domínio com única entidade `Authorization` (sem `Transaction`) e nomes enxutos DC47, `pismowire` responsável por `entity="transaction"`/nomes wire e o contrato/schema inalterados
+- [x] T018 [P][US11] Atualizar `docs/specs/platform.md` para refletir `Authorization` única, a porta `Authenticator`/no-op e a ordem do fluxo, mantendo stack/configuração/schema e tabelas externas apenas com `00/05/51/94` (sem `55/03`)
+- [x] T019 [US11] Confirmar que `api/openapi.yaml`, `scripts/sql/init.sql`, `scripts/docker/mockserver/expectations.json`, `.env.example`, `docker-compose.yaml` e `scripts/k8s/configmap.yaml` não foram alterados contratualmente e não contêm `55/03`/`AUTH_SERVICE_*`/`CARD_API_*`; validar `docker compose config >/dev/null`
+
+**Checkpoint**: documentação de arquitetura reflete o domínio único e a autenticação no-op; contrato externo, schema, OpenAPI, mocks e infraestrutura preservados.
+
+---
+
+## Fase 4: Fechamento
+
+- [x] T020 Rodar `go mod tidy` somente se necessário e revisar `git diff go.mod go.sum` para confirmar que nenhuma dependência nova foi adicionada
+- [x] T021 Rodar `gofmt -l .`, `go test ./...`, `go build ./...`, `go vet ./...`, `make arch-check` e `docker compose config >/dev/null` na raiz do repo
+- [x] T022 [P] [US11] Buscar referências residuais em `internal/core/`, `cmd/` e adapters por `domain.Transaction`, `EntityTransaction`, `AmountTransaction`, `TransactionTimestamp`, `TransactionType`, `ChipTransaction`, `ChipApplicationTransactionCounter`, `AUTH_SERVICE_`, `CARD_API_`, `pinauth`, `cardapi`, corrigindo o que for funcional; confirmar `api/openapi.yaml`, `README.md` e `docs/specs/platform.md` sem `55/03` nas respostas externas
+- [x] T023 Revisar `SC-001`–`SC-017` da spec e confirmar que comportamentos fora do escopo permanecem inalterados (health, autenticação da plataforma, observabilidade, graceful shutdown, contrato Pismo/65 campos/evento SNS/schema)
+- [x] T024 Revisar `git status --porcelain`/`git diff --name-only` e confirmar que esta implementação se restringe ao escopo previsto (core, `pismowire`, adapters/handler/MySQL/SNS, `cmd/main.go`, testes e `README.md`/`AGENTS.md`/`docs/specs/platform.md`, além dos docs do sdd-plan); desconsiderar alterações pré-existentes não commitadas do refactor Pismo/refinamento e as deleções pré-existentes de `docs/specs/constitution.md`/`docs/stories/001-autorizacao-de-transacao.md`, e confirmar que `api/openapi.yaml`, `scripts/sql/init.sql`, mocks, `.env.example`, Compose e K8s não mudaram
+- [x] T025 [US11] Atualizar `docs/specs/README.md` com o status da `001-autorizacao-de-transacao` para implementada/verificada em 2027-01-01, somente após T021 verde
+
+**Checkpoint**: todos os comandos de verificação verdes, `SC-001`–`SC-017` revisados, `55/03` restrito à spec/refinamento/domínio/testes, documentação/status atualizados e diff revisado.
 
 ---
 
 ## Dependências e Ordem de Execução
 
 - Fase 0 bloqueia as demais.
-- Na Fase 1, T003–T007 (domínio/portas) orientam T008–T021; T010 (`init.sql`) deve ficar alinhado a T008/T009; T011–T015 dependem das portas de T007; T016–T017 dependem do resultado de T007/T013; T020–T021 fecham a compilação removendo PIN/`card-api` e ajustando `cmd/main.go`.
-- O checkpoint de compilação completa da Fase 1 só é possível após T021; a Fase 2 depende da Fase 1 concluída para refletir o contrato implementado.
-- T030 bloqueia T033; T032 e T034 são de revisão final.
+- Na Fase 1, T003–T005 (domínio/portas) orientam T006–T007; o checkpoint do core antecede a Fase 2.
+- Na Fase 2, T008 (`pismowire`) orienta T009–T015; T014 (`cmd/main.go`) depende de T005/T006; a compilação completa só fica verde após T015.
+- A Fase 3 depende da Fase 2 concluída para a documentação refletir o código real; T019 valida a preservação do contrato/infra.
+- T020–T021 bloqueiam T025; T022–T024 são de revisão final.
 
 ## Rastreabilidade
 
 | Requisito | Tarefas |
 |---|---|
-| FR-001 | T003, T004, T016, T017, T022 |
-| FR-002 | T003, T004, T005, T016, T017, T022 |
-| FR-003 | T003, T004, T005, T016, T017 |
-| FR-004 | T003, T007, T008, T013, T014, T016, T017 |
-| FR-005 | T008, T009, T013, T014 |
-| FR-006 | T007, T011, T013, T014 |
-| FR-007 | T007, T013, T014, T015 |
-| FR-008 | T007, T012, T013, T014 |
-| FR-009 | T008, T013, T014, T015 |
-| FR-010 | T003, T008, T010, T013, T014 |
-| FR-011 | T013, T014, T015 |
-| FR-012 | T007, T016, T017 |
-| FR-013 | T013, T014, T016, T017 |
-| FR-014 | T013, T014, T016, T019, T020 |
-| FR-015 | T006, T007, T013, T020, T021, T023, T024, T025, T026, T027, T028, T032 |
-| FR-016 | T008, T009, T010 |
-| FR-017 | T016, T017, T022, T023, T024, T025, T026, T027, T028, T033 |
-| FR-018 | T018, T021, T034 |
-| FR-019 | T013, T014, T016, T017 |
-| FR-020 | T013, T015, T016, T018, T019 |
-| FR-021 | T003, T004, T008, T010 |
-| FR-022 | T003, T008, T010, T015 |
-| FR-023 | T003, T012, T013 |
-| FR-024 | T007, T012, T013, T026, T028 |
-| SC-001 | T003, T004, T005, T013, T016, T017 |
-| SC-002 | T007, T008, T011, T012, T013, T014, T015, T016, T017 |
-| SC-003 | T013, T014, T015, T016, T017 |
-| SC-004 | T008, T009, T013, T014, T016, T017 |
-| SC-005 | T013, T014, T016, T017 |
-| SC-006 | T013, T014, T016, T017 |
-| SC-007 | T008, T009, T010 |
-| SC-008 | T013, T015 |
-| SC-009 | T016, T017, T022, T023, T026, T027, T028 |
-| SC-010 | T020, T024, T025 |
-| SC-011 | T015, T016, T018, T019 |
-| SC-012 | T030 |
+| FR-001 | T002, T008, T009, T019 |
+| FR-002 | T002, T008, T009 |
+| FR-003 | T002, T008, T009 |
+| FR-004 | T005, T006, T007, T012, T015 |
+| FR-005 | T006, T007, T012 |
+| FR-006 | T005, T006, T007, T010 |
+| FR-007 | T006, T007, T013 |
+| FR-008 | T005, T006, T007, T011 |
+| FR-009 | T006, T007, T012, T013 |
+| FR-010 | T003, T006, T007, T012 |
+| FR-011 | T006, T007, T013 |
+| FR-012 | T003, T006, T007, T009, T015 |
+| FR-013 | T006, T007, T009 |
+| FR-014 | T006, T007, T009 |
+| FR-015 | T002, T005, T014, T019, T022 |
+| FR-016 | T002, T012, T019 |
+| FR-017 | T008, T009, T015, T016, T017, T018, T019 |
+| FR-018 | T014, T015, T023 |
+| FR-019 | T009, T015 |
+| FR-020 | T006, T007, T009, T013, T016, T017, T018 |
+| FR-021 | T008, T012 |
+| FR-022 | T008, T012 |
+| FR-023 | T003, T006, T011 |
+| FR-024 | T005, T006, T011, T016, T018 |
+| FR-025 | T003, T004, T008, T009, T012, T013 |
+| FR-026 | T003, T004, T008, T012 |
+| FR-027 | T005, T008, T009, T010, T012, T013, T014 |
+| FR-028 | T005, T006, T007, T015 |
+| FR-029 | T014, T015, T022 |
+| FR-030 | T003, T006, T007, T009 |
+| FR-031 | T016, T017, T018, T019, T022, T024 |
+| FR-032 | T008, T009, T010, T011, T012, T013, T014, T015, T016, T017, T018, T021, T025 |
+| SC-001 | T002, T008, T009, T015 |
+| SC-002 | T006, T007, T009, T010, T011, T013, T015 |
+| SC-003 | T006, T007, T013, T015 |
+| SC-004 | T006, T007, T012, T015 |
+| SC-005 | T006, T007, T009, T010, T015 |
+| SC-006 | T006, T009, T015 |
+| SC-007 | T012, T019 |
+| SC-008 | T006, T013 |
+| SC-009 | T008, T009, T015, T016, T017, T018 |
+| SC-010 | T014, T015, T019, T022 |
+| SC-011 | T007, T013, T014, T016, T017, T018 |
+| SC-012 | T021 |
+| SC-013 | T003, T004, T005, T008, T021, T022 |
+| SC-014 | T005, T008, T009, T010, T012, T013, T014, T021 |
+| SC-015 | T005, T006, T007, T015 |
+| SC-016 | T003, T006, T007, T014, T015 |
+| SC-017 | T016, T017, T018, T019, T021, T022, T024 |

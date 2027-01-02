@@ -3,12 +3,12 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/clodoaldomarques/authorizer-api/internal/adapters/pismowire"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/ports"
 	"github.com/clodoaldomarques/core-sdk/pkg/auth"
@@ -45,9 +45,9 @@ func (s *Server) Authorize(c echo.Context) error {
 		return c.JSON(http.StatusInternalServerError, errorResponse{Error: "internal server error"})
 	}
 
-	req, err := bindPismoRequest(c.Request())
+	authorization, err := bindAuthorization(c.Request())
 	if err != nil {
-		var validationErr *domain.ValidationError
+		var validationErr *pismowire.ValidationError
 		if errors.As(err, &validationErr) {
 			return c.JSON(http.StatusBadRequest, errorResponse{Error: validationErr.Error()})
 		}
@@ -58,9 +58,9 @@ func (s *Server) Authorize(c echo.Context) error {
 	defer cancel()
 
 	result, err := s.authorize.Authorize(ctx, ports.AuthorizeInput{
-		Request: req,
-		XCID:    cid,
-		XTenant: auth.GetTenant(c, ""),
+		Authorization: authorization,
+		XCID:          cid,
+		XTenant:       auth.GetTenant(c, ""),
 	})
 	if err != nil {
 		return writeAuthorizeError(c, ctx, err)
@@ -73,37 +73,27 @@ func (s *Server) Authorize(c echo.Context) error {
 	})
 }
 
-func bindPismoRequest(r *http.Request) (domain.PismoRequest, error) {
-	var req domain.PismoRequest
+func bindAuthorization(r *http.Request) (domain.Authorization, error) {
 	if r.Body == nil {
-		return req, errInvalidPayload
+		return domain.Authorization{}, errInvalidPayload
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil || len(raw) > maxRequestBodyBytes {
-		return req, errInvalidPayload
+		return domain.Authorization{}, errInvalidPayload
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return req, errInvalidPayload
+		return domain.Authorization{}, errInvalidPayload
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		return req, errInvalidPayload
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return req, errInvalidPayload
-	}
-	return req, nil
+	return pismowire.DecodeAndValidate(trimmed)
 }
 
 func writeAuthorizeError(c echo.Context, ctx context.Context, err error) error {
-	var validationErr *domain.ValidationError
+	var validationErr *pismowire.ValidationError
 	switch {
 	case errors.As(err, &validationErr):
 		return c.JSON(http.StatusBadRequest, errorResponse{Error: validationErr.Error()})
-	case errors.Is(err, domain.ErrValidation):
+	case errors.Is(err, pismowire.ErrValidation):
 		return c.JSON(http.StatusBadRequest, errorResponse{Error: "invalid payload"})
 	case errors.Is(err, domain.ErrDependencyTimeout) ||
 		errors.Is(err, context.DeadlineExceeded) ||

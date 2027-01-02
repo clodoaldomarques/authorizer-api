@@ -6,7 +6,6 @@ import "errors"
 // The HTTP handler only maps these sentinels to the response contract; internal
 // details are never exposed to the caller.
 var (
-	ErrValidation                = errors.New("validation error")
 	ErrDuplicate                 = errors.New("duplicate authorization")
 	ErrInsufficientBalance       = errors.New("insufficient balance")
 	ErrDependencyTimeout         = errors.New("dependency timeout")
@@ -14,20 +13,3 @@ var (
 	ErrInvalidDependencyResponse = errors.New("invalid dependency response")
 	ErrInternal                  = errors.New("internal server error")
 )
-
-// ValidationError identifies the first invalid or missing request field.
-type ValidationError struct {
-	Field string
-}
-
-func (e *ValidationError) Error() string {
-	return "validation failed: " + e.Field
-}
-
-func (e *ValidationError) Unwrap() error {
-	return ErrValidation
-}
-
-func validationError(field string) error {
-	return &ValidationError{Field: field}
-}

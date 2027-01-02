@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
@@ -13,31 +14,34 @@ import (
 	"github.com/google/uuid"
 )
 
-// AuthorizeUseCase orchestrates the Pismo Zero Balance authorization flow.
+// AuthorizeUseCase orchestrates the authorization flow.
 type AuthorizeUseCase struct {
-	repo      ports.AuthorizationRepository
-	fraud     ports.FraudEvaluator
-	balance   ports.BalanceBlocker
-	publisher ports.EventPublisher
-	now       func() time.Time
-	newCorrID func() string
+	repo          ports.AuthorizationRepository
+	authenticator ports.Authenticator
+	fraud         ports.FraudEvaluator
+	balance       ports.BalanceBlocker
+	publisher     ports.EventPublisher
+	now           func() time.Time
+	newCorrID     func() string
 }
 
 var _ ports.AuthorizeUseCase = (*AuthorizeUseCase)(nil)
 
 func NewAuthorizeUseCase(
 	repo ports.AuthorizationRepository,
+	authenticator ports.Authenticator,
 	fraud ports.FraudEvaluator,
 	balance ports.BalanceBlocker,
 	publisher ports.EventPublisher,
 ) *AuthorizeUseCase {
 	return &AuthorizeUseCase{
-		repo:      repo,
-		fraud:     fraud,
-		balance:   balance,
-		publisher: publisher,
-		now:       func() time.Time { return time.Now() },
-		newCorrID: func() string { return uuid.NewString() },
+		repo:          repo,
+		authenticator: authenticator,
+		fraud:         fraud,
+		balance:       balance,
+		publisher:     publisher,
+		now:           func() time.Time { return time.Now() },
+		newCorrID:     func() string { return uuid.NewString() },
 	}
 }
 
@@ -48,12 +52,8 @@ func (uc *AuthorizeUseCase) Authorize(ctx context.Context, input ports.Authorize
 	rootSpan, ctx := tracer.NewSpanFromContext(ctx, "AuthorizeUseCase::Authorize", businessAttributes(input))
 	defer rootSpan.End()
 
-	if err := input.Request.Validate(); err != nil {
-		rootSpan.SetError(err)
-		return ports.AuthorizeResult{}, err
-	}
-
 	meta := ports.RequestMetadata{CID: input.XCID, Tenant: input.XTenant}
+	auth := input.Authorization
 
 	respond := func(decision domain.Decision) (ports.AuthorizeResult, error) {
 		rootSpan.AddAttributes(map[string]any{
@@ -79,7 +79,7 @@ func (uc *AuthorizeUseCase) Authorize(ctx context.Context, input ports.Authorize
 	}
 
 	duplicateSpan, stepCtx := tracer.NewSpanFromContext(ctx, "AuthorizeUseCase::CheckDuplicate", businessAttributes(input))
-	exists, err := uc.repo.ExistsByAuthorizationID(stepCtx, input.Request.ID)
+	exists, err := uc.repo.ExistsByAuthorizationID(stepCtx, auth.ID)
 	if err != nil {
 		duplicateSpan.SetError(err)
 		duplicateSpan.End()
@@ -97,8 +97,31 @@ func (uc *AuthorizeUseCase) Authorize(ctx context.Context, input ports.Authorize
 	if err := contextError(ctx); err != nil {
 		return fail(err)
 	}
+	authSpan, stepCtx := tracer.NewSpanFromContext(ctx, "AuthorizeUseCase::Authenticate", businessAttributes(input))
+	approved, err := uc.authenticator.Authenticate(stepCtx, auth, meta)
+	if err != nil {
+		authSpan.SetError(err)
+		authSpan.End()
+		return fail(classifyIntegrationError(stepCtx, err))
+	}
+	authSpan.AddAttributes(map[string]any{"approved": approved})
+	authSpan.End()
+	if !approved {
+		decision := domain.AuthenticationDeniedDecision()
+		if err := uc.persistDecision(ctx, auth, decision); err != nil {
+			if errors.Is(err, domain.ErrDuplicate) {
+				return respond(domain.DuplicateDecision())
+			}
+			return fail(classifyPersistenceError(ctx, err))
+		}
+		return respond(decision)
+	}
+
+	if err := contextError(ctx); err != nil {
+		return fail(err)
+	}
 	fraudSpan, stepCtx := tracer.NewSpanFromContext(ctx, "AuthorizeUseCase::EvaluateFraud", businessAttributes(input))
-	approved, err := uc.fraud.EvaluateFraud(stepCtx, input.Request, meta)
+	approved, err = uc.fraud.EvaluateFraud(stepCtx, auth, meta)
 	if err != nil {
 		fraudSpan.SetError(err)
 		fraudSpan.End()
@@ -108,7 +131,7 @@ func (uc *AuthorizeUseCase) Authorize(ctx context.Context, input ports.Authorize
 	fraudSpan.End()
 	if !approved {
 		decision := domain.FraudDeniedDecision()
-		if err := uc.persistDecision(ctx, input.Request, decision); err != nil {
+		if err := uc.persistDecision(ctx, auth, decision); err != nil {
 			if errors.Is(err, domain.ErrDuplicate) {
 				return respond(domain.DuplicateDecision())
 			}
@@ -123,10 +146,10 @@ func (uc *AuthorizeUseCase) Authorize(ctx context.Context, input ports.Authorize
 	balanceSpan, stepCtx := tracer.NewSpanFromContext(ctx, "AuthorizeUseCase::BlockBalance", businessAttributes(input))
 	err = uc.balance.Block(stepCtx, ports.BalanceBlockRequest{
 		CorrelationID:  uc.newCorrID(),
-		ProcessingCode: input.Request.Fields.ProcessingCode,
-		AccountID:      input.Request.Fields.AccountIDString(),
+		ProcessingCode: auth.ProcessingCode,
+		AccountID:      accountIDString(auth),
 		OrgID:          meta.Tenant,
-		Amount:         input.Request.Fields.AmountSettlementFixed(),
+		Amount:         amountSettlementFixed(auth),
 	}, meta)
 	if err != nil {
 		balanceSpan.SetError(err)
@@ -136,7 +159,7 @@ func (uc *AuthorizeUseCase) Authorize(ctx context.Context, input ports.Authorize
 		}
 		if errors.Is(err, domain.ErrInsufficientBalance) {
 			decision := domain.InsufficientBalanceDecision()
-			if err := uc.persistDecision(ctx, input.Request, decision); err != nil {
+			if err := uc.persistDecision(ctx, auth, decision); err != nil {
 				if errors.Is(err, domain.ErrDuplicate) {
 					return respond(domain.DuplicateDecision())
 				}
@@ -149,11 +172,8 @@ func (uc *AuthorizeUseCase) Authorize(ctx context.Context, input ports.Authorize
 	balanceSpan.End()
 
 	decision := domain.ApprovedDecision()
-	auth := domain.Authorization{
-		Request:   input.Request,
-		Decision:  decision,
-		CreatedAt: uc.now().UTC(),
-	}
+	auth.Decision = decision
+	auth.CreatedAt = uc.now().UTC()
 
 	if err := contextError(ctx); err != nil {
 		return fail(err)
@@ -206,18 +226,30 @@ func (uc *AuthorizeUseCase) Authorize(ctx context.Context, input ports.Authorize
 	return respond(decision)
 }
 
-func (uc *AuthorizeUseCase) persistDecision(ctx context.Context, req domain.PismoRequest, decision domain.Decision) error {
-	auth := domain.Authorization{
-		Request:   req,
-		Decision:  decision,
-		CreatedAt: uc.now().UTC(),
-	}
+func (uc *AuthorizeUseCase) persistDecision(ctx context.Context, base domain.Authorization, decision domain.Decision) error {
+	auth := base
+	auth.Decision = decision
+	auth.CreatedAt = uc.now().UTC()
 	return uc.repo.RunInTransaction(ctx, func(tx ports.Transaction) error {
 		if err := contextError(ctx); err != nil {
 			return err
 		}
 		return tx.Insert(ctx, auth)
 	})
+}
+
+func accountIDString(auth domain.Authorization) string {
+	if auth.AccountID == nil {
+		return ""
+	}
+	return strconv.FormatInt(*auth.AccountID, 10)
+}
+
+func amountSettlementFixed(auth domain.Authorization) string {
+	if auth.AmountSettlement == nil {
+		return ""
+	}
+	return auth.AmountSettlement.StringFixed(2)
 }
 
 func classifyPersistenceError(ctx context.Context, err error) error {
@@ -232,7 +264,7 @@ func classifyPersistenceError(ctx context.Context, err error) error {
 
 func businessAttributes(input ports.AuthorizeInput) map[string]any {
 	return map[string]any{
-		"authorization_id": input.Request.ID,
+		"authorization_id": input.Authorization.ID,
 		"x_cid":            input.XCID,
 		"x_tenant":         input.XTenant,
 	}
@@ -280,7 +312,7 @@ func (uc *AuthorizeUseCase) logProcessed(ctx context.Context, input ports.Author
 	logger.Info(ctx, "authorization processed", logger.Fields{
 		"x_cid":            meta.CID,
 		"x_tenant":         meta.Tenant,
-		"authorization_id": input.Request.ID,
+		"authorization_id": input.Authorization.ID,
 		"response_code":    decision.ResponseCode,
 		"is_approved":      decision.IsApproved,
 	})
@@ -290,7 +322,7 @@ func (uc *AuthorizeUseCase) logError(ctx context.Context, input ports.AuthorizeI
 	logger.Error(ctx, "authorization failed", logger.Fields{
 		"x_cid":            meta.CID,
 		"x_tenant":         meta.Tenant,
-		"authorization_id": input.Request.ID,
+		"authorization_id": input.Authorization.ID,
 		"error":            err.Error(),
 	})
 }

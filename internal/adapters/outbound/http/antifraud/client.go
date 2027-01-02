@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/clodoaldomarques/authorizer-api/internal/adapters/outbound/http/httpx"
+	"github.com/clodoaldomarques/authorizer-api/internal/adapters/pismowire"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/ports"
 )
@@ -27,8 +28,8 @@ type fraudResponse struct {
 	Approved *bool `json:"approved"`
 }
 
-func (c *Client) EvaluateFraud(ctx context.Context, req domain.PismoRequest, meta ports.RequestMetadata) (bool, error) {
-	status, raw, err := c.http.PostJSON(ctx, path, meta.CID, meta.Tenant, req)
+func (c *Client) EvaluateFraud(ctx context.Context, auth domain.Authorization, meta ports.RequestMetadata) (bool, error) {
+	status, raw, err := c.http.PostJSON(ctx, path, meta.CID, meta.Tenant, pismowire.FromDomain(auth))
 	if err != nil {
 		return false, err
 	}

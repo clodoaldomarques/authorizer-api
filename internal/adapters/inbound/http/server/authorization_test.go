@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/clodoaldomarques/authorizer-api/internal/adapters/pismowire"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/ports"
 	"github.com/google/uuid"
@@ -24,18 +25,12 @@ type fakeAuthorize struct {
 	deadline time.Time
 	result   ports.AuthorizeResult
 	err      error
-	validate bool
 }
 
 func (f *fakeAuthorize) Authorize(ctx context.Context, input ports.AuthorizeInput) (ports.AuthorizeResult, error) {
 	f.calls++
 	f.input = input
 	f.deadline, _ = ctx.Deadline()
-	if f.validate {
-		if err := input.Request.Validate(); err != nil {
-			return ports.AuthorizeResult{}, err
-		}
-	}
 	return f.result, f.err
 }
 
@@ -113,12 +108,12 @@ func TestAuthorize_Approved(t *testing.T) {
 	require.Equal(t, 1, uc.calls)
 	assert.Equal(t, "cid-123", uc.input.XCID)
 	assert.Equal(t, "TN-12345678", uc.input.XTenant)
-	assert.Equal(t, "1111", uc.input.Request.ID)
-	assert.Equal(t, "transaction", uc.input.Request.Entity)
-	assert.Equal(t, "0100", uc.input.Request.Fields.MTI)
-	assert.Equal(t, int64(1234), *uc.input.Request.Fields.AccountID)
-	assert.Equal(t, "00", uc.input.Request.Fields.ProcessingCode)
-	assert.JSONEq(t, `{"arbitrary":{"nested":true}}`, string(uc.input.Request.CardMetadata))
+	assert.Equal(t, "1111", uc.input.Authorization.ID)
+	assert.Equal(t, "transaction", uc.input.Authorization.Entity)
+	assert.Equal(t, "0100", uc.input.Authorization.MTI)
+	assert.Equal(t, int64(1234), *uc.input.Authorization.AccountID)
+	assert.Equal(t, "00", uc.input.Authorization.ProcessingCode)
+	assert.Equal(t, map[string]any{"arbitrary": map[string]any{"nested": true}}, uc.input.Authorization.CardMetadata)
 	assert.WithinDuration(t, start.Add(2*time.Second), uc.deadline, 200*time.Millisecond)
 }
 
@@ -154,6 +149,15 @@ func TestAuthorize_BusinessRefusals(t *testing.T) {
 				MerchantDenialCode: "03",
 			},
 			body: `{"is_approved":false,"response_code":"94","merchant_denial_code":"03"}`,
+		},
+		{
+			name: "authentication denied from real authenticator",
+			result: ports.AuthorizeResult{
+				IsApproved:         false,
+				ResponseCode:       "55",
+				MerchantDenialCode: "03",
+			},
+			body: `{"is_approved":false,"response_code":"55","merchant_denial_code":"03"}`,
 		},
 	}
 	for _, tt := range tests {
@@ -197,13 +201,13 @@ func TestAuthorize_ErrorResponses(t *testing.T) {
 	}{
 		{
 			name:   "validation field",
-			err:    &domain.ValidationError{Field: "mti"},
+			err:    &pismowire.ValidationError{Field: "mti"},
 			status: http.StatusBadRequest,
 			body:   `{"error":"validation failed: mti"}`,
 		},
 		{
 			name:   "generic validation",
-			err:    domain.ErrValidation,
+			err:    pismowire.ErrValidation,
 			status: http.StatusBadRequest,
 			body:   `{"error":"invalid payload"}`,
 		},
@@ -286,7 +290,7 @@ func TestAuthorize_InvalidPayloads(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			uc := &fakeAuthorize{validate: true, result: ports.AuthorizeResult{IsApproved: true, ResponseCode: "00"}}
+			uc := &fakeAuthorize{result: ports.AuthorizeResult{IsApproved: true, ResponseCode: "00"}}
 			s := New(&fakeHealth{}, uc)
 
 			rec := doAuthorizeRequest(t, s, tt.body, map[string]string{"x-cid": "cid-bad"})
@@ -311,14 +315,14 @@ func TestAuthorize_ValidationErrors(t *testing.T) {
 			body := mutatePayload(t, func(_ map[string]any, fields map[string]any) {
 				delete(fields, field)
 			})
-			uc := &fakeAuthorize{validate: true}
+			uc := &fakeAuthorize{}
 			s := New(&fakeHealth{}, uc)
 
 			rec := doAuthorizeRequest(t, s, body, nil)
 
 			assert.Equal(t, http.StatusBadRequest, rec.Code)
 			assert.JSONEq(t, `{"error":"validation failed: `+field+`"}`, rec.Body.String())
-			assert.Equal(t, 1, uc.calls)
+			assert.Equal(t, 0, uc.calls)
 			_, err := uuid.Parse(rec.Header().Get("x-cid"))
 			assert.NoError(t, err)
 		})
@@ -328,13 +332,14 @@ func TestAuthorize_ValidationErrors(t *testing.T) {
 		body := mutatePayload(t, func(root map[string]any, _ map[string]any) {
 			root["entity"] = "card"
 		})
-		uc := &fakeAuthorize{validate: true}
+		uc := &fakeAuthorize{}
 		s := New(&fakeHealth{}, uc)
 
 		rec := doAuthorizeRequest(t, s, body, nil)
 
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
 		assert.JSONEq(t, `{"error":"validation failed: entity"}`, rec.Body.String())
+		assert.Equal(t, 0, uc.calls)
 	})
 
 	t.Run("card metadata conditional", func(t *testing.T) {
@@ -343,13 +348,14 @@ func TestAuthorize_ValidationErrors(t *testing.T) {
 				"additional_service_request_data": map[string]any{"account_name_request": "I"},
 			}
 		})
-		uc := &fakeAuthorize{validate: true}
+		uc := &fakeAuthorize{}
 		s := New(&fakeHealth{}, uc)
 
 		rec := doAuthorizeRequest(t, s, body, nil)
 
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
 		assert.JSONEq(t, `{"error":"validation failed: account_name_request_result"}`, rec.Body.String())
+		assert.Equal(t, 0, uc.calls)
 	})
 }
 
@@ -405,8 +411,7 @@ func TestAuthorize_ValidVariations(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			body := mutatePayload(t, tt.mutate)
 			uc := &fakeAuthorize{
-				validate: true,
-				result:   ports.AuthorizeResult{IsApproved: true, ResponseCode: "00"},
+				result: ports.AuthorizeResult{IsApproved: true, ResponseCode: "00"},
 			}
 			s := New(&fakeHealth{}, uc)
 

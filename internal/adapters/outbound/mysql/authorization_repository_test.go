@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/clodoaldomarques/authorizer-api/internal/adapters/pismowire"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/ports"
 	mysqlDriver "github.com/go-sql-driver/mysql"
@@ -254,14 +254,11 @@ const fullAuthorizationJSON = `{
 
 func sampleAuthorization(t *testing.T) domain.Authorization {
 	t.Helper()
-	var req domain.PismoRequest
-	require.NoError(t, json.Unmarshal([]byte(fullAuthorizationJSON), &req))
-	require.NoError(t, req.Validate())
-	return domain.Authorization{
-		Request:   req,
-		Decision:  domain.ApprovedDecision(),
-		CreatedAt: time.Date(2026, 12, 27, 12, 0, 0, 123000000, time.UTC),
-	}
+	auth, err := pismowire.DecodeAndValidate([]byte(fullAuthorizationJSON))
+	require.NoError(t, err)
+	auth.Decision = domain.ApprovedDecision()
+	auth.CreatedAt = time.Date(2026, 12, 27, 12, 0, 0, 123000000, time.UTC)
+	return auth
 }
 
 func TestExistsByAuthorizationID(t *testing.T) {
@@ -318,10 +315,9 @@ func TestRunInTransactionInsertAndCommit(t *testing.T) {
 	args := state.committed[0]
 	require.Len(t, args, 75)
 
-	f := auth.Request.Fields
 	assert.Equal(t, "1111", args[0])
 	assert.Equal(t, "transaction", args[1])
-	assert.Equal(t, f.MTI, args[2])
+	assert.Equal(t, auth.MTI, args[2])
 	assert.Equal(t, int64(1234), args[3])
 	assert.Equal(t, int64(5678), args[4])
 	assert.Equal(t, "10.00", args[5])
@@ -425,13 +421,13 @@ func TestInsertNullableFieldsAndDeclineDecision(t *testing.T) {
 	    "cardholder_street_address": "Street"
 	  }
 	}`
-	var req domain.PismoRequest
-	require.NoError(t, json.Unmarshal([]byte(minimalJSON), &req))
-	require.NoError(t, req.Validate())
-	auth.Request = req
+	decoded, err := pismowire.DecodeAndValidate([]byte(minimalJSON))
+	require.NoError(t, err)
+	auth = decoded
 	auth.Decision = domain.InsufficientBalanceDecision()
+	auth.CreatedAt = time.Date(2026, 12, 27, 12, 0, 0, 123000000, time.UTC)
 
-	err := repo.RunInTransaction(context.Background(), func(tx ports.Transaction) error {
+	err = repo.RunInTransaction(context.Background(), func(tx ports.Transaction) error {
 		return tx.Insert(context.Background(), auth)
 	})
 
@@ -457,6 +453,25 @@ func TestInsertNullableFieldsAndDeclineDecision(t *testing.T) {
 	assert.Equal(t, false, args[71])
 	assert.Equal(t, "51", args[72])
 	assert.Equal(t, "02", args[73])
+}
+
+func TestInsertAuthenticationDeniedDecision(t *testing.T) {
+	state := &fakeState{}
+	repo := NewAuthorizationRepository(openFakeDB(t, state))
+	auth := sampleAuthorization(t)
+	auth.Decision = domain.AuthenticationDeniedDecision()
+
+	err := repo.RunInTransaction(context.Background(), func(tx ports.Transaction) error {
+		return tx.Insert(context.Background(), auth)
+	})
+
+	require.NoError(t, err)
+	require.Len(t, state.committed, 1)
+	args := state.committed[0]
+	require.Len(t, args, 75)
+	assert.Equal(t, false, args[71])
+	assert.Equal(t, "55", args[72])
+	assert.Equal(t, "03", args[73])
 }
 
 func TestRunInTransactionRollbackOnCallbackError(t *testing.T) {

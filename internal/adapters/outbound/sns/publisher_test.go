@@ -8,6 +8,7 @@ import (
 	"time"
 
 	awsSNS "github.com/aws/aws-sdk-go-v2/service/sns"
+	"github.com/clodoaldomarques/authorizer-api/internal/adapters/pismowire"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/domain"
 	"github.com/clodoaldomarques/authorizer-api/internal/core/authorizer/ports"
 	"github.com/google/uuid"
@@ -86,14 +87,11 @@ const sampleRequestJSON = `{
 
 func sampleAuthorization(t *testing.T) domain.Authorization {
 	t.Helper()
-	var req domain.PismoRequest
-	require.NoError(t, json.Unmarshal([]byte(sampleRequestJSON), &req))
-	require.NoError(t, req.Validate())
-	return domain.Authorization{
-		Request:   req,
-		Decision:  domain.ApprovedDecision(),
-		CreatedAt: time.Date(2026, 12, 27, 12, 0, 0, 123000000, time.UTC),
-	}
+	auth, err := pismowire.DecodeAndValidate([]byte(sampleRequestJSON))
+	require.NoError(t, err)
+	auth.Decision = domain.ApprovedDecision()
+	auth.CreatedAt = time.Date(2026, 12, 27, 12, 0, 0, 123000000, time.UTC)
+	return auth
 }
 
 type eventEnvelope struct {
