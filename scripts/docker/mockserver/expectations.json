@@ -1,1 +1,81 @@
-[]
+[
+  {
+    "httpRequest": {
+      "method": "POST",
+      "path": "/v1/fraud-evaluations",
+      "body": {
+        "type": "JSON",
+        "json": "{\"id\":\"fraud-denied\"}",
+        "matchType": "ONLY_MATCHING_FIELDS"
+      }
+    },
+    "httpResponse": {
+      "statusCode": 200,
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"approved\":false}"
+    },
+    "times": {
+      "unlimited": true
+    }
+  },
+  {
+    "httpRequest": {
+      "method": "POST",
+      "path": "/v1/fraud-evaluations"
+    },
+    "httpResponse": {
+      "statusCode": 200,
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"approved\":true}"
+    },
+    "times": {
+      "unlimited": true
+    }
+  },
+  {
+    "httpRequest": {
+      "method": "POST",
+      "path": "/v1/balances/accounts/entries",
+      "body": {
+        "type": "STRING",
+        "string": "\"amount\":\"99.99\"",
+        "subString": true
+      }
+    },
+    "httpResponse": {
+      "statusCode": 400,
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"code\":\"ERR0003\",\"error\":\"insuficient balance\"}"
+    },
+    "times": {
+      "unlimited": true
+    }
+  },
+  {
+    "httpRequest": {
+      "method": "POST",
+      "path": "/v1/balances/accounts/entries",
+      "body": {
+        "type": "STRING",
+        "string": "\"balance\":\"available\",\"operation\":\"DEBIT\"",
+        "subString": true
+      }
+    },
+    "httpResponse": {
+      "statusCode": 200,
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"account_id\":\"1234\",\"balances\":{\"available\":\"87.66\",\"savings\":\"0.00\",\"blocked\":\"12.34\"}}"
+    },
+    "times": {
+      "unlimited": true
+    }
+  }
+]

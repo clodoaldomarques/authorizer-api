@@ -26,7 +26,7 @@ func (f *fakeHealth) Health(ctx context.Context) error {
 
 func TestReadiness(t *testing.T) {
 	health := &fakeHealth{}
-	s := New(health)
+	s := New(health, nil)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/health/ready", nil)
@@ -39,7 +39,7 @@ func TestReadiness(t *testing.T) {
 
 func TestReadiness_Unavailable(t *testing.T) {
 	health := &fakeHealth{err: errors.New("dependency down")}
-	s := New(health)
+	s := New(health, nil)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/health/ready", nil)
@@ -51,7 +51,7 @@ func TestReadiness_Unavailable(t *testing.T) {
 }
 
 func TestLiveness(t *testing.T) {
-	s := New(&fakeHealth{})
+	s := New(&fakeHealth{}, nil)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/health/live", nil)
